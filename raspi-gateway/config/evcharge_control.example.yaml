@@ -1,0 +1,53 @@
+# Installation example, not a copy of the live configuration.
+# Review phase/contract limits and sensors before selecting raspi_auto.
+mode: "off"
+min_amps: 8
+max_amps: 8
+absolute_max_amps: 8
+voltage_default: 230
+grid_target_w: -100
+grid_charge_enabled: false
+export_start_margin_w: 700
+plug_auto_start: true
+plug_start_min_export_w: 150
+pv_battery_start_soc_pct: 50
+ev_low_soc_force_start_pct: 0
+# 0 disables the SOC boost; choose 0..100 from HA or the Raspberry dashboard.
+# With boost enabled and fresh EV SOC below this threshold, use available grid
+# headroom; afterwards use SDM surplus and permitted home-battery discharge.
+ev_grid_boost_until_soc_pct: 0
+ev_grid_boost_target_w: 2700
+import_reduce_threshold_w: 300
+import_stop_threshold_w: 1800
+l1_current_soft_a: 10
+l1_current_hard_a: 12
+l1_power_soft_w: 2300
+l1_power_hard_w: 2760
+contract_soft_w: 2700
+contract_hard_w: 3000
+min_change_delta_a: 2
+min_seconds_between_restarts: 180
+start_export_stable_s: 90
+stop_import_stable_s: 180
+# Critical SDM samples must be at most 15s old. A higher configured value does
+# not relax the independent electrical watchdog's 15s ceiling.
+sensor_stale_s: 15
+ha_heartbeat_timeout_s: 60
+manual_override_s: 600
+actuation_backend: kitcom_usb
+kitcom_current_command: CC
+control_interval_s: 10
+command_log_file: evcharge_commands.jsonl
+autopilot_dry_run: false
+# Set the actual SDM ESPHome endpoint via EVCHARGE_ESPHOME_HOST in the env file.
+esphome_host: ""
+esphome_port: 6053
+esphome_host_env: EVCHARGE_ESPHOME_HOST
+esphome_port_env: EVCHARGE_ESPHOME_PORT
+esphome_encryption_key_env: EVCHARGE_ESPHOME_KEY
+ha_url_env: HA_URL
+ha_token_env: HA_TOKEN
+# On the Raspberry, set HA_URL in /etc/evcharge-gateway/evcharge_control.env.
+# Do not store HA_TOKEN or EVCHARGE_ESPHOME_KEY in this YAML.
+mqtt_enabled: false
+mqtt_snapshot_file: ""

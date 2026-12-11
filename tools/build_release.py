@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Build a deterministic archive of the reviewed Git tree. No working files."""
+import argparse
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parents[1]
+NAME = "evcharge-legrand-v0.1.0-beta.1"
+LIST = "docs/PACKAGE_ALLOWLIST.md"
+MANIFEST = "SHA256SUMS"
+PRIVATE = re.compile(
+    r"(?i)(?:\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"
+    r"|[A-Z]:[\\/]Users[\\/]|/home/[\w.-]+/|(?:\b[0-9a-f]{2}:){5}[0-9a-f]{2}\b"
+    r"|FT232R_USB_UART_(?!EXAMPLE)[A-Z\d]{8}\b|SerialNumber:(?!000000)\d{6}\b"
+    r"|-----BEGIN (?:RSA |OPENSSH )?PRIVATE KEY-----)"
+)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def validate(name, blob, allowed):
+    path = PurePosixPath(name)
+    require(not path.is_absolute() and ".." not in path.parts and str(path) == name and
+            re.fullmatch(r"[a-zA-Z0-9_./-]+", name) and not path.parts[0] in
+            {"out", "dist", "secrets", "private", ".git"}, f"unsafe path {name}")
+    if name == "docs/dashboard.png":
+        require(blob.startswith(b"\x89PNG\r\n\x1a\n"), "invalid dashboard image")
+        return
+    require(path.suffix in {".txt", ".md", ".py", ".sh", ".service", ".yaml", ".yml", ".js",
+                            ".mjs", ".css", ".html", ".example"} or
+            name in {"LICENSE", ".gitignore", ".gitattributes"}, f"unapproved type {name}")
+    text = blob.decode("utf-8")
+    require("\x00" not in text and "\ufffd" not in text and not PRIVATE.search(text),
+            f"review text or private data in {name}")
+    if name.endswith(".env.example"):
+        for line in text.splitlines():
+            key, _, value = line.partition("=")
+            if key.endswith(("TOKEN", "PASSWORD", "KEY")):
+                require(not value.strip(), f"nonempty credential in {name}")
+    if name.endswith(".md"):
+        for href in re.findall(r"\]\(([^)]+)\)", text):
+            if href.startswith(("http://", "https://", "#")):
+                continue
+            resolved = (ROOT / path.parent / href.split("#")[0]).resolve()
+            require(resolved.is_relative_to(ROOT) and resolved.relative_to(ROOT).as_posix() in allowed,
+                    f"unpackaged link in {name}: {href}")
+
+
+def build(out):
+    require(not git("status", "--porcelain", "--untracked-files=no").strip(), "Commit tracked edits first")
+    head = git("rev-parse", "HEAD").decode().strip()
+    raw = git("show", f"{head}:{LIST}").decode()
+    names = raw.split("```text\n", 1)[1].split("\n```", 1)[0].splitlines()
+    allowed = set(names)
+    entries = {}
+    for row in git("ls-tree", "-r", head).decode().splitlines():
+        details, name = row.split("\t", 1)
+        mode, kind, oid = details.split()
+        require(kind == "blob" and mode in {"100644", "100755"}, f"unsupported entry {name}")
+        entries[name] = (mode, oid)
+    require(len(names) == len(allowed) and allowed == entries.keys(),
+            f"Review package list versus tracked tree: {sorted(allowed.symmetric_difference(entries))}")
+    files = {}
+    for name in sorted(allowed):
+        data = git("cat-file", "blob", entries[name][1])
+        validate(name, data, allowed)
+        files[name] = data
+    files[MANIFEST] = "".join(f"{digest(blob)}  {name}\n" for name, blob in files.items()).encode()
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / (NAME + ".zip")
+    with ZipFile(target, "x", compression=ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            entry = ZipInfo(f"{NAME}/{name}", date_time=(2026, 12, 11, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = int(entries.get(name, ("100644",))[0], 8) << 16
+            archive.writestr(entry, data, compress_type=ZIP_DEFLATED, compresslevel=9)
+    with ZipFile(target) as archive:
+        require(archive.testzip() is None and len(archive.infolist()) == len(files), "archive entries mismatch")
+        for name, data in files.items():
+            require(archive.read(f"{NAME}/{name}") == data, f"content mismatch: {name}")
+    checksum = f"{digest(target.read_bytes())}  {target.name}\n"
+    target.with_suffix(".zip.sha256").write_text(checksum, encoding="ascii", newline="\n")
+    print(f"{head} | {len(allowed)} sources + {MANIFEST}")
+    print(checksum.strip())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "dist")
+    build(parser.parse_args().out)

@@ -1,0 +1,4 @@
+aioesphomeapi==45.3.1
+PyYAML==6.0.3
+pyserial==3.5
+websocket-client==1.8.0

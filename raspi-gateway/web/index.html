@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Controllo ricarica · KitCom</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/static/styles.css?v=public-1" />
+  </head>
+  <body class="is-offline">
+    <main class="shell">
+      <header class="top-console" aria-labelledby="coreTitle">
+        <div class="brand-block">
+          <p class="eyebrow">Gateway locale · compatibile con Legrand EV Charge</p>
+          <h1 id="coreTitle">Controllo ricarica</h1>
+          <div class="status-row">
+            <div class="status-pill" id="connectionPill">
+              <span class="dot"></span>
+              <span id="connectionText">offline</span>
+            </div>
+            <span class="link-label" id="heroSubtitle">Verifica collegamento</span>
+          </div>
+          <p class="device-line" id="deviceLine">Raspberry Pi · KitCom USB · RS485</p>
+        </div>
+
+        <div class="access-card" id="accessCard" role="status" aria-atomic="true">
+          <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="14" y="12" width="48" height="60" rx="12" fill="currentColor" fill-opacity=".08"/>
+            <path d="M27 21h22M38 72v4c0 12 40 12 40-3V59M69 41h18v9a9 9 0 0 1-18 0ZM73 41v-8m10 8v-8"/>
+            <path d="m43 31-15 17h10l-4 12 15-18H39z" fill="currentColor" stroke="none"/>
+          </svg>
+          <div>
+            <strong id="accessLabel">Sola lettura</strong>
+            <p id="accessHint">Verifica dei permessi in corso. Stop resta disponibile.</p>
+          </div>
+        </div>
+
+        <div class="status-strip" aria-label="Stato rapido">
+          <div class="mini-card">
+            <span>Interfaccia</span>
+            <strong id="heroBackend">Offline</strong>
+          </div>
+          <div class="mini-card">
+            <span>Sessione</span>
+            <strong id="heroSession">--</strong>
+          </div>
+          <div class="mini-card">
+            <span>Wallbox</span>
+            <strong id="heroWallbox">--</strong>
+          </div>
+          <div class="mini-card">
+            <span>Modalità</span>
+            <strong id="heroMode">--</strong>
+          </div>
+          <div class="mini-card metric">
+            <span>Richiesta</span>
+            <strong id="heroSetpoint">-- A</strong>
+          </div>
+          <div class="mini-card metric">
+            <span>Corrente</span>
+            <strong id="heroCurrent">-- A</strong>
+          </div>
+          <div class="mini-card metric">
+            <span>Potenza</span>
+            <strong id="heroPower">-- kW</strong>
+          </div>
+        </div>
+      </header>
+
+      <section class="panel hero-banner" id="heroBanner" aria-label="Stato attuale">
+        <div class="hb-main">
+          <span class="hb-lamp" id="hbLamp"></span>
+          <div class="hb-msg">
+            <strong id="hbHead">Caricamento…</strong>
+            <span id="hbDetail">Lettura stato dal gateway</span>
+          </div>
+        </div>
+        <div class="hb-socs">
+          <div class="hb-soc">
+            <span class="hb-k">Carica auto</span>
+            <b id="hbEvSoc">-- %</b>
+            <div class="hb-track"><i id="hbEvFill"></i></div>
+          </div>
+          <div class="hb-soc">
+            <span class="hb-k">Accumulo FV casa</span>
+            <b id="hbHomeSoc">-- %</b>
+            <div class="hb-track"><i id="hbHomeFill"></i></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="primary-grid">
+        <section class="panel command-panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Operativo</p>
+              <h2 id="chargeStatus">--</h2>
+            </div>
+            <div class="mode-pill" id="modeValue">--</div>
+          </div>
+
+          <div class="drive-layout">
+            <div class="gauge">
+              <canvas id="gaugeCanvas" width="260" height="260"></canvas>
+              <div class="gauge-center">
+                <span id="instantCurrent">--</span>
+                <small>A reali</small>
+              </div>
+            </div>
+
+            <div class="command-stack">
+              <div class="readout-pair">
+                <div class="readout">
+                  <span>Corrente reale</span>
+                  <strong id="ternaLive">-- A</strong>
+                  <small class="readout-note" id="estimatedPower">-- kW</small>
+                </div>
+                <div class="readout">
+                  <span>Setpoint wallbox</span>
+                  <strong id="settingCurrent">-- A</strong>
+                  <small class="readout-note" id="setpointOwner">--</small>
+                </div>
+              </div>
+
+              <p class="guard-line" id="wallboxCommandGuard" hidden>Backend wallbox non operativo: comandi protetti.</p>
+
+              <label class="slider-label" for="currentSlider">
+                <span>Corrente manuale</span>
+                <strong><span id="sliderValue">8</span> A</strong>
+              </label>
+              <input id="currentSlider" type="range" min="8" max="32" step="1" value="8" disabled />
+              <p class="guard-line" id="autopilotGuard" hidden>
+                Modalità <span id="autopilotGuardMode">--</span> attiva. Per mantenere la corrente scelta seleziona <b>Manuale</b>.
+              </p>
+
+              <div class="button-grid main-actions">
+                <button class="primary" id="startBtn" disabled>Avvia carica</button>
+                <button class="danger" id="stopBtn">Stop wallbox</button>
+                <button id="applyCurrentBtn" disabled>Applica corrente senza avviare</button>
+              </div>
+
+              <div class="last-command">
+                <span>Ultimo comando</span>
+                <strong id="lastCommand" role="status">Nessun comando</strong>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel smart-panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Modalità di ricarica</p>
+              <h2>Regolazione automatica</h2>
+            </div>
+            <div class="mode-pill" id="smartSafety">--</div>
+          </div>
+
+          <div class="decision-line">
+            <span class="hb-lamp idle" id="decisionLamp"></span>
+            <div class="decision-msg">
+              <strong id="opsReason">--</strong>
+              <small id="opsReasonDetail">--</small>
+            </div>
+          </div>
+
+          <div class="ops-grid">
+            <div class="ops-card primary-status">
+              <span>Interfaccia attiva</span>
+              <strong id="opsBackend">--</strong>
+              <small id="opsBackendDetail">--</small>
+            </div>
+            <div class="ops-card metric-big">
+              <span>Limite effettivo</span>
+              <strong id="opsEffectiveLimit">-- A</strong>
+              <small id="opsLimitDetail">--</small>
+            </div>
+            <div class="ops-card">
+              <span>Immissione in rete</span>
+              <strong id="smartExport">-- W</strong>
+              <small>SDM630 totale</small>
+            </div>
+            <div class="ops-card">
+              <span>Accumulo casa</span>
+              <strong id="smartPvBattery">-- %</strong>
+              <small>avvio da <span id="smartPvBatteryStart">-- %</span></small>
+            </div>
+          </div>
+
+          <p class="policy-line">
+            <span id="chargePolicy">In attesa delle impostazioni di ricarica dal Raspberry.</span>
+            Vedi <a id="showThresholds" href="#thresholds">Soglie di ricarica automatica</a>.
+          </p>
+
+          <div class="smart-actions">
+            <button id="smartRaspiBtn" disabled>Raspi Auto</button>
+            <button id="smartHaBtn" disabled>HA Primary</button>
+            <button id="smartManualBtn" disabled>Manuale</button>
+            <button class="danger ghost" id="smartSafeBtn" disabled>Pausa ricarica</button>
+          </div>
+          <p class="policy-line">Con <b>Manuale</b> scegli la corrente. <b>Pausa</b> sospende la ripartenza automatica. Per riprendere seleziona <b>Raspi Auto</b>.</p>
+          <div class="mode-desc" id="modeDesc" hidden></div>
+        </section>
+      </section>
+
+      <section class="panel trip-profile" id="tripProfile" hidden data-state="unavailable" aria-labelledby="tripProfileTitle">
+        <div class="panel-head trip-profile-head">
+          <div>
+            <p class="eyebrow">Profilo temporaneo</p>
+            <h2 id="tripProfileTitle">Ricarica viaggio</h2>
+          </div>
+          <span class="mode-pill trip-profile-status" id="tripProfileStatus" role="status">Verifica in corso</span>
+        </div>
+        <p class="trip-profile-summary" id="tripProfileSummary">Lettura dello stato del profilo.</p>
+        <div class="trip-profile-metrics">
+          <div class="trip-profile-metric">
+            <span>Obiettivo auto</span>
+            <strong id="tripProfileTarget">-- %</strong>
+            <small id="tripProfileLimit">Limite auto: -- %</small>
+          </div>
+          <div class="trip-profile-metric">
+            <span>Carica auto</span>
+            <strong id="tripProfileSoc">-- %</strong>
+            <div class="hb-track" aria-hidden="true"><i id="tripProfileSocFill"></i></div>
+          </div>
+          <div class="trip-profile-metric">
+            <span>Obiettivo rete</span>
+            <strong id="tripProfileGrid">-- kW</strong>
+            <small>Import netto · SDM630</small>
+          </div>
+          <div class="trip-profile-metric">
+            <span>Limite rete</span>
+            <strong id="tripProfileHardLimit">-- kW</strong>
+            <small>Totale delle tre fasi</small>
+          </div>
+        </div>
+        <div class="trip-profile-notes">
+          <div>
+            <h3>Ripristino automatico</h3>
+            <p>Alla conclusione tornano le impostazioni precedenti del profilo, salvo quelle modificate da te.</p>
+            <p class="trip-profile-restoration" id="tripProfileRestoration">Valori precedenti non disponibili.</p>
+          </div>
+          <div>
+            <h3>Impostazioni modificabili</h3>
+            <p id="tripProfileEditable">I controlli restano disponibili. La modifica delle impostazioni del profilo lo conclude: il campo cambiato viene mantenuto e gli altri vengono ripristinati.</p>
+          </div>
+        </div>
+        <p class="small trip-profile-updated" id="tripProfileUpdated">In attesa del primo aggiornamento.</p>
+      </section>
+
+      <details class="panel debug-panel" id="thresholds">
+        <summary>
+          <span>Soglie di ricarica automatica</span>
+          <small>Rete rapida · accumulo · avvio al minimo</small>
+        </summary>
+        <div class="thresholds-body">
+          <div class="smart-config">
+            <label class="slider-label" for="evGridBoostSlider">
+              <span>Rete rapida fino al SOC auto</span>
+              <strong><span id="evGridBoostValue">--</span>%</strong>
+            </label>
+            <input id="evGridBoostSlider" type="range" min="0" max="100" step="0.1" value="0" aria-describedby="evGridBoostHelp evGridBoostSaved" disabled />
+            <button id="applyEvGridBoostBtn" disabled>Applica rete rapida</button>
+            <p class="smart-config-help" id="evGridBoostHelp">Sotto soglia usa la potenza disponibile entro i limiti impostati. Poi privilegia fotovoltaico e accumulo. Imposta 0% per disattivare la rete rapida. Il limite finale si imposta sull’auto.</p>
+            <p class="smart-config-help" id="evGridBoostSaved" aria-live="polite">Soglia sul Raspberry non disponibile</p>
+          </div>
+          <div class="smart-config">
+            <label class="slider-label" for="pvBatteryStartSlider">
+              <span>L'auto parte quando l'accumulo di casa è ≥</span>
+              <strong><span id="pvBatteryStartValue">--</span>%</strong>
+            </label>
+            <input id="pvBatteryStartSlider" type="range" min="22" max="100" step="1" value="50" disabled />
+            <button id="applyPvBatteryStartBtn" disabled>Applica soglia</button>
+          </div>
+          <div class="smart-config">
+            <label class="slider-label" for="evLowSocStartSlider">
+              <span>Avvio al minimo sotto SOC auto</span>
+              <strong><span id="evLowSocStartValue">--</span>%</strong>
+            </label>
+            <input id="evLowSocStartSlider" type="range" min="0" max="100" step="0.1" value="30" disabled />
+            <button id="applyEvLowSocStartBtn" disabled>Applica avvio al minimo</button>
+            <p class="smart-config-help">Vale quando la rete rapida è disattivata. Il SOC indica la percentuale di carica della batteria.</p>
+          </div>
+        </div>
+      </details>
+
+      <section class="panel chart-panel">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">Energia in tempo reale</p>
+            <h2>FV / consumi / wallbox / rete</h2>
+          </div>
+          <div class="chart-head-right">
+            <span class="small" id="solarFollowStatus">In attesa dei dati</span>
+          </div>
+        </div>
+        <div class="chart-legend">
+          <span><i style="--dot:#19d58a"></i>Produzione FV</span>
+          <span><i style="--dot:#ff7a18"></i>Consumo totale</span>
+          <span><i style="--dot:#b96cff"></i>Potenza wallbox</span>
+          <span><i style="--dot:#ff596d"></i>Import rete (sopra lo zero)</span>
+          <span><i style="--dot:#3d6ef0"></i>Export rete (sotto lo zero)</span>
+          <span><i style="--dot:#facc15"></i>Batteria (+scarica / −carica)</span>
+        </div>
+        <canvas id="solarFollowCanvas" height="320"></canvas>
+      </section>
+
+      <details class="panel debug-panel">
+        <summary>
+          <span>Diagnostica</span>
+          <small>KitCom USB, RS485 e controllo locale</small>
+        </summary>
+
+        <div class="advanced-grid">
+          <section class="advanced-card">
+            <h3>Rete e protezioni</h3>
+            <div class="ops-grid">
+              <div class="ops-card">
+                <span>Stato wallbox</span>
+                <strong id="opsWallboxState">--</strong>
+                <small id="opsWallboxMode">--</small>
+              </div>
+              <div class="ops-card">
+                <span>Corrente reale</span>
+                <strong id="opsCurrent">-- A</strong>
+                <small id="opsPower">-- kW</small>
+              </div>
+              <div class="ops-card">
+                <span>Limite richiesto</span>
+                <strong id="opsRequestedLimit">-- A</strong>
+                <small id="opsRequestedDetail">--</small>
+              </div>
+              <div class="ops-card">
+                <span>Rete trifase</span>
+                <strong id="smartGrid">-- W</strong>
+                <small>saldo delle fasi</small>
+              </div>
+              <div class="ops-card">
+                <span>Fase L1</span>
+                <strong id="smartL1">--</strong>
+                <small>fase della wallbox</small>
+              </div>
+              <div class="ops-card">
+                <span>SOC auto basso</span>
+                <strong id="smartEvLowSocStart">-- %</strong>
+                <small>avvio minimo se sotto soglia</small>
+              </div>
+            </div>
+          </section>
+
+          <section class="advanced-card">
+            <h3>Stato del controller</h3>
+            <div class="smart-grid">
+              <div class="smart-readout"><span>Modalità</span><strong id="smartMode">--</strong></div>
+              <div class="smart-readout"><span>Gestione</span><strong id="smartOwner">--</strong></div>
+              <div class="smart-readout"><span>Richiesta</span><strong id="smartTarget">-- A</strong></div>
+              <div class="smart-readout"><span>Sorgente</span><strong id="smartProvider">--</strong></div>
+              <div class="smart-readout"><span>Stato</span><strong id="smartProviderStatus">--</strong></div>
+              <div class="smart-readout"><span>Riserva locale</span><strong id="smartFallback">--</strong></div>
+              <div class="smart-readout"><span>Segnale HA</span><strong id="smartHeartbeat">-- s</strong></div>
+              <div class="smart-readout"><span>Simulazione</span><strong id="smartDryRun">--</strong></div>
+              <div class="smart-readout"><span>Interfaccia</span><strong id="smartBackend">--</strong></div>
+              <div class="smart-readout"><span>Comando KitCom</span><strong id="smartKitcomCommand">--</strong></div>
+              <div class="smart-readout"><span>ESPHome</span><strong id="smartEsphome">--</strong></div>
+              <div class="smart-readout"><span>FV</span><strong id="smartPvPower">-- W</strong></div>
+              <div class="smart-readout"><span>Consenso FV</span><strong id="smartPvBatteryGate">--</strong></div>
+              <div class="smart-readout"><span>Attesa</span><strong id="smartCooldown">-- s</strong></div>
+              <div class="smart-readout wide"><span>Motivo</span><strong id="smartReason">--</strong></div>
+            </div>
+          </section>
+
+          <section class="advanced-card">
+            <h3>KitCom USB</h3>
+            <div class="smart-grid">
+              <div class="smart-readout"><span>KitCom USB</span><strong id="kitcomUsbState">--</strong></div>
+              <div class="smart-readout"><span>Modalità KitCom</span><strong id="kitcomMode">--</strong></div>
+              <div class="smart-readout"><span>Inizializzazione</span><strong id="kitcomInitialized">--</strong></div>
+              <div class="smart-readout"><span>Modbus</span><strong id="kitcomModbus">--</strong></div>
+              <div class="smart-readout"><span>Stato</span><strong id="kitcomStateLabel">--</strong></div>
+              <div class="smart-readout"><span>Errore</span><strong id="kitcomError">--</strong></div>
+              <div class="smart-readout"><span>CC attuale</span><strong id="kitcomCc">--</strong></div>
+              <div class="smart-readout"><span>CCS tetto</span><strong id="kitcomCcs">--</strong></div>
+              <div class="smart-readout"><span>Limite CCEl</span><strong id="kitcomCcel">--</strong></div>
+              <div class="smart-readout"><span>Cavo</span><strong id="kitcomCcca">--</strong></div>
+              <div class="smart-readout"><span>Livelli</span><strong id="kitcomCcsl">--</strong></div>
+            </div>
+          </section>
+
+          <section class="advanced-card">
+            <div class="panel-head compact-head">
+              <h3>RS485 · sola lettura</h3>
+              <button id="refreshBtn">Aggiorna</button>
+            </div>
+            <div class="smart-grid">
+              <div class="smart-readout"><span>Stato</span><strong id="rs485Status">--</strong></div>
+              <div class="smart-readout"><span>Porta</span><strong id="rs485Port">--</strong></div>
+              <div class="smart-readout"><span>Modbus</span><strong id="rs485Link">--</strong></div>
+              <div class="smart-readout"><span>Età lettura</span><strong id="rs485Freshness">--</strong></div>
+              <div class="smart-readout wide"><span>Ultimo errore</span><strong id="rs485Error">--</strong></div>
+            </div>
+          </section>
+        </div>
+      </details>
+
+      <section class="panel manuals-panel">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">Uso quotidiano</p>
+            <h2>Guida ai controlli</h2>
+          </div>
+          <span class="small">KitCom USB · controllo locale</span>
+        </div>
+        <div class="manual-grid">
+          <div class="manual-card">
+            <span>Accesso</span>
+            <strong>Sola lettura</strong>
+            <small>Il gateway mostra i dati e consente solo Stop. I comandi si abilitano nella configurazione del gateway. Il pannello in alto indica i limiti di corrente configurati.</small>
+          </div>
+          <div class="manual-card">
+            <span>Stato</span>
+            <strong>In attesa o in carica?</strong>
+            <small>Avvio autorizzato significa che la wallbox attende l’auto. Per verificare l’erogazione controlla la corrente reale. Il valore impostato indica solo il limite richiesto.</small>
+          </div>
+          <div class="manual-card">
+            <span>Controllo manuale</span>
+            <strong>Avvia o modifica la corrente</strong>
+            <small>Seleziona Manuale e scegli gli ampere. Avvia carica richiede anche la partenza. Applica corrente cambia solo il valore. Le protezioni possono ridurre o fermare la carica.</small>
+          </div>
+          <div class="manual-card">
+            <span>Automatico</span>
+            <strong>Raspi Auto e HA Primary</strong>
+            <small>Raspi Auto regola la corrente sul Raspberry. HA Primary richiede che Home Assistant invii i valori di corrente. Verifica la sorgente delle misure in Diagnostica.</small>
+          </div>
+          <div class="manual-card">
+            <span>Corrente e soglie</span>
+            <strong>Conferma la selezione</strong>
+            <small>I cursori conservano le modifiche durante gli aggiornamenti. Premi Applica e controlla la conferma del gateway. Esc annulla la modifica locale.</small>
+          </div>
+          <div class="manual-card">
+            <span>Arresto</span>
+            <strong>Stop wallbox</strong>
+            <small>Invia la richiesta di arresto e mette in pausa la regolazione. Verifica l’esito e la corrente reale. Se il gateway è irraggiungibile lo stop da qui non è garantito.</small>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+    <script src="/static/app.js?v=public-1"></script>
+  </body>
+</html>

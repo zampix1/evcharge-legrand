@@ -1,0 +1,32 @@
+[Unit]
+Description=EV Charge local USB gateway
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/evcharge-gateway/config/evcharge_control.yaml
+
+[Service]
+Type=simple
+User=evcharge
+Group=evcharge
+SupplementaryGroups=dialout
+WorkingDirectory=/var/lib/evcharge-gateway
+EnvironmentFile=/etc/evcharge-gateway/evcharge_control.env
+ExecStart=/opt/evcharge-gateway/current/.venv/bin/python -E -s -B /opt/evcharge-gateway/current/evcharge_gateway.py --web-root /opt/evcharge-gateway/current/web --control-config /var/lib/evcharge-gateway/config/evcharge_control.yaml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/evcharge-gateway
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

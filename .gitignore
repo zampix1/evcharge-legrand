@@ -1,0 +1,42 @@
+# Local state and credentials
+.env
+*.env
+*.secret
+*.secrets
+*.pem
+*.key
+*credentials*
+secrets/
+secrets.yaml
+.private/
+private/
+raspi-gateway/config/evcharge_control.yaml
+evcharge_control.yaml
+ha-entities.json
+charging-profile.json
+
+# Test, build and deployment artefacts
+out/
+dist/
+*.log
+*.jsonl
+*.zip
+*.tgz
+*.tar*
+*.apk
+*.bin
+*.dump
+*.pcap*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv*/
+venv/
+node_modules/
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Legacy workstation-only helper
+scripts/check_private_overlay.py

@@ -1,0 +1,225 @@
+# HA package. No commands on startup, polls or slider changes.
+rest:
+  - resource: !secret evcharge_status_url
+    headers:
+      Authorization: !secret evcharge_authorization
+    scan_interval: 10
+    timeout: 5
+    sensor:
+      - name: EVCharge Gateway
+        unique_id: evcharge_gateway
+        value_template: "{{ value_json.mode if value_json.ok | default(false) else 'unavailable' }}"
+        json_attributes:
+          - effective_mode
+          - sensor_source
+          - sensor_provider_status
+          - sensor_freshness_s
+          - wallbox_operational
+          - wallbox_operational_source
+          - wallbox
+          - sensors
+          - safety_state
+          - target_amps
+          - target_reason
+          - cooldown_remaining_s
+          - autopilot_dry_run
+          - control_config
+  - resource: !secret evcharge_access_url
+    headers:
+      Authorization: !secret evcharge_authorization
+    scan_interval: 30
+    timeout: 5
+    sensor:
+      - name: EVCharge Access
+        unique_id: evcharge_access
+        value_template: "{{ 'enabled' if value_json.control_enabled | default(false) else 'disabled' }}"
+        json_attributes: [kitcom_configured, min_amps, max_amps]
+
+template:
+  - sensor:
+      - name: EVCharge Session
+        unique_id: evcharge_session
+        availability: "{{ has_value('sensor.evcharge_gateway') }}"
+        state: >-
+          {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
+          {% if not w.get('connected') %}Collegamento assente
+          {% elif w.get('instant_current_a') | float(0) > 0.5 %}In carica
+          {% elif w.get('ev_connected') is false %}Auto scollegata
+          {% elif w.get('ev_connected') is true %}Collegata · in attesa
+          {% else %}Stato auto incerto{% endif %}
+      - name: EVCharge Current
+        unique_id: evcharge_current
+        device_class: current
+        unit_of_measurement: A
+        state_class: measurement
+        availability: >-
+          {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
+          {{ has_value('sensor.evcharge_gateway') and w.get('connected') and is_number(w.get('instant_current_a')) }}
+        state: "{{ (state_attr('sensor.evcharge_gateway', 'wallbox') or {}).get('instant_current_a') }}"
+      - name: EVCharge Grid
+        unique_id: evcharge_grid
+        device_class: power
+        unit_of_measurement: W
+        state_class: measurement
+        availability: >-
+          {{ has_value('sensor.evcharge_gateway')
+             and state_attr('sensor.evcharge_gateway', 'sensor_provider_status') == 'ok'
+             and is_number((state_attr('sensor.evcharge_gateway', 'sensors') or {}).get('grid_total_w')) }}
+        state: "{{ (state_attr('sensor.evcharge_gateway', 'sensors') or {}).get('grid_total_w') }}"
+
+input_number:
+  evcharge_manual_amps:
+    name: Corrente manuale richiesta
+    min: 8
+    max: 32
+    step: 1
+    unit_of_measurement: A
+    mode: slider
+  evcharge_boost:
+    name: Rete rapida fino al SOC auto
+    min: 0
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    mode: box
+  evcharge_battery:
+    name: Soglia accumulo di casa
+    min: 22
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    mode: box
+  evcharge_minimum:
+    name: Avvio al minimo sotto il SOC auto
+    min: 0
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    mode: box
+
+rest_command:
+  evcharge_mode:
+    url: !secret evcharge_mode_url
+    method: post
+    headers:
+      Authorization: !secret evcharge_authorization
+    content_type: application/json
+    payload: '{{ {"mode": control_mode, "source": "MANUAL"} | to_json }}'
+    timeout: 10
+  evcharge_target:
+    url: !secret evcharge_target_url
+    method: post
+    headers:
+      Authorization: !secret evcharge_authorization
+    content_type: application/json
+    payload: '{{ {"amps": amps | int, "source": "MANUAL", "reason": "ha_manual"} | to_json }}'
+    timeout: 15
+  evcharge_stop:
+    url: !secret evcharge_stop_url
+    method: post
+    headers:
+      Authorization: !secret evcharge_authorization
+    content_type: application/json
+    payload: '{"source":"MANUAL","reason":"ha_stop"}'
+    timeout: 15
+  evcharge_setting:
+    url: !secret evcharge_config_url
+    method: post
+    headers:
+      Authorization: !secret evcharge_authorization
+    content_type: application/json
+    payload: "{{ {setting: percent | float} | to_json }}"
+    timeout: 10
+
+script:
+  evcharge_stop:
+    alias: EVCharge · Ferma e sospendi
+    mode: single
+    sequence:
+      # Independent of the cached access flag, telemetry and session state.
+      - action: script.turn_off
+        target:
+          entity_id: script.evcharge_command
+        continue_on_error: true
+      - action: rest_command.evcharge_stop
+        response_variable: reply
+      - if: "{{ reply.status != 200 or reply.content is not mapping or reply.content.get('ok') is not true }}"
+        then:
+          - stop: "Stop non confermato dal gateway. Controlla la wallbox."
+            error: true
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.evcharge_gateway
+
+  evcharge_command:
+    alias: EVCharge · Comando esplicito
+    mode: single
+    fields:
+      operation:
+        required: true
+        name: Operazione
+        selector:
+          select:
+            options: [auto, manual, boost, battery, minimum]
+    sequence:
+      - variables:
+          settings:
+            boost: ev_grid_boost_until_soc_pct
+            battery: pv_battery_start_soc_pct
+            minimum: ev_low_soc_force_start_pct
+          amps: "{{ states('input_number.evcharge_manual_amps') | int(-1) }}"
+      - if: "{{ not is_state('sensor.evcharge_access', 'enabled') or is_state('script.evcharge_stop', 'on') }}"
+        then:
+          - stop: "Comandi non abilitati o arresto in corso."
+            error: true
+      - choose:
+          - conditions: "{{ operation in ['auto', 'manual'] }}"
+            sequence:
+              - if: >-
+                  {{ operation == 'manual' and not
+                     (8 <= amps <= 32 and amps <= state_attr('sensor.evcharge_access', 'max_amps') | int(0)
+                      and amps >= state_attr('sensor.evcharge_access', 'min_amps') | int(99)) }}
+                then:
+                  - stop: "Controlla corrente e limiti del gateway."
+                    error: true
+              - action: rest_command.evcharge_mode
+                data:
+                  control_mode: "{{ 'raspi_auto' if operation == 'auto' else 'manual' }}"
+                response_variable: mode_reply
+              - if: "{{ mode_reply.status != 200 or mode_reply.content is not mapping or mode_reply.content.get('ok') is not true }}"
+                then:
+                  - stop: "Cambio di modalità non confermato."
+                    error: true
+              - if: "{{ operation == 'manual' }}"
+                then:
+                  - action: rest_command.evcharge_target
+                    data:
+                      amps: "{{ amps }}"
+                    response_variable: target_reply
+                  - if: "{{ target_reply.status != 200 or target_reply.content is not mapping or target_reply.content.get('ok') is not true }}"
+                    then:
+                      - stop: "Modalità manuale attiva. Corrente o avvio non confermati. Controlla le protezioni."
+                        error: true
+          - conditions: "{{ operation in settings }}"
+            sequence:
+              - variables:
+                  percent: "{{ states('input_number.evcharge_' ~ operation) | float(-1) }}"
+              - if: "{{ not ((22 if operation == 'battery' else 0) <= percent <= 100) }}"
+                then:
+                  - stop: "Soglia non valida."
+                    error: true
+              - action: rest_command.evcharge_setting
+                data:
+                  setting: "{{ settings[operation] }}"
+                  percent: "{{ percent }}"
+                response_variable: config_reply
+              - if: "{{ config_reply.status != 200 or config_reply.content is not mapping or config_reply.content.get('ok') is not true }}"
+                then:
+                  - stop: "Soglia non confermata dal gateway."
+                    error: true
+        default:
+          - stop: "Operazione sconosciuta."
+            error: true
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.evcharge_gateway

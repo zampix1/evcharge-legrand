@@ -1,0 +1,151 @@
+title: EV Charge
+views:
+  - title: Ricarica
+    path: charge
+    icon: mdi:ev-station
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: entities
+            title: Wallbox
+            entities:
+              - entity: sensor.evcharge_session
+                name: Stato locale
+              - entity: sensor.evcharge_current
+                name: Corrente rilevata
+              - entity: sensor.evcharge_gateway
+                name: Modalità impostata
+              - entity: sensor.evcharge_grid
+                name: Rete · positivo in prelievo
+              - entity: sensor.evcharge_access
+                name: Comandi gateway
+          - type: button
+            name: Stop e pausa automatica
+            icon: mdi:stop-circle-outline
+            icon_height: 42px
+            tap_action:
+              action: perform-action
+              perform_action: script.evcharge_stop
+          - type: markdown
+            content: |
+              **Stop** richiede l’arresto e mantiene la pausa fino a un cambio modalità. Richiede l’autorizzazione del gateway. Verifica la corrente dopo il comando.
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: sensor.evcharge_access
+                state: enabled
+            card:
+              type: vertical-stack
+              cards:
+                - type: button
+                  name: Attiva automatico
+                  icon: mdi:autorenew
+                  icon_height: 38px
+                  tap_action:
+                    action: perform-action
+                    perform_action: script.evcharge_command
+                    data:
+                      operation: auto
+                    confirmation:
+                      text: Abilitare la regolazione automatica e la possibile ripartenza?
+                - type: entities
+                  title: Manuale
+                  entities:
+                    - input_number.evcharge_manual_amps
+                    - type: button
+                      name: Imposta A e richiedi avvio
+                      action_name: Avvia
+                      tap_action:
+                        action: perform-action
+                        perform_action: script.evcharge_command
+                        data:
+                          operation: manual
+                        confirmation:
+                          text: Passare in manuale e richiedere la carica alla corrente selezionata?
+      - type: vertical-stack
+        cards:
+          - type: markdown
+            title: Soglie sul gateway
+            content: |
+              {% set c = state_attr('sensor.evcharge_gateway', 'control_config') or {} %}
+              {% if has_value('sensor.evcharge_gateway') and c %}
+              **Rete rapida** fino al {{ c.get('ev_grid_boost_until_soc_pct', '—') }} % auto
+
+              **Accumulo di casa** dal {{ c.get('pv_battery_start_soc_pct', '—') }} %
+
+              **Avvio al minimo** sotto il {{ c.get('ev_low_soc_force_start_pct', '—') }} % auto
+
+              **Corrente ammessa** da {{ c.get('min_amps', '—') }} a {{ c.get('max_amps', '—') }} A
+              {% else %}
+              Lettura delle soglie non disponibile.
+              {% endif %}
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: sensor.evcharge_access
+                state: enabled
+            card:
+              type: entities
+              title: Modifica una soglia
+              entities:
+                - input_number.evcharge_boost
+                - type: button
+                  name: Rete rapida
+                  action_name: Applica
+                  tap_action:
+                    action: perform-action
+                    perform_action: script.evcharge_command
+                    data:
+                      operation: boost
+                - input_number.evcharge_battery
+                - type: button
+                  name: Accumulo di casa
+                  action_name: Applica
+                  tap_action:
+                    action: perform-action
+                    perform_action: script.evcharge_command
+                    data:
+                      operation: battery
+                - input_number.evcharge_minimum
+                - type: button
+                  name: Avvio al minimo
+                  action_name: Applica
+                  tap_action:
+                    action: perform-action
+                    perform_action: script.evcharge_command
+                    data:
+                      operation: minimum
+          - type: markdown
+            content: |
+              I campi di modifica sono bozze locali. Controlla il valore confermato in **Soglie sul gateway** dopo ogni modifica.
+
+              Con SOC auto valido, **Rete rapida** usa la potenza disponibile entro i limiti. Alla soglia si passa alle rinnovabili. Con rete rapida a 0% torna disponibile la regola di avvio al minimo. Il limite finale dell’auto resta separato.
+      - type: markdown
+        title: Controllo e misure
+        content: |
+          {% set g = 'sensor.evcharge_gateway' %}
+          {% if has_value(g) %}
+          {% set w = state_attr(g, 'wallbox') or {} %}
+          {% set s = state_attr(g, 'sensors') or {} %}
+          **Modalità effettiva** · {{ state_attr(g, 'effective_mode') }}
+
+          **Simulazione automatica** · {{ 'sì' if state_attr(g, 'autopilot_dry_run') else 'no' }}
+
+          **Protezioni** · {{ state_attr(g, 'safety_state') }}
+
+          **Decisione** · {{ state_attr(g, 'target_reason') }}
+
+          **Attesa residua** · {{ (state_attr(g, 'cooldown_remaining_s') or 0) | round(0) }} s
+
+          **Setpoint wallbox** · {{ w.get('setpoint_a') if w.get('connected') and is_number(w.get('setpoint_a')) else '—' }} A
+
+          **Letture** · {{ state_attr(g, 'sensor_source') }} / {{ state_attr(g, 'sensor_provider_status') }}
+
+          **Età misure** · {{ state_attr(g, 'sensor_freshness_s') | float(-1) | round(1) }} s
+
+          **SOC auto** · {{ s.get('ev_soc_pct') if is_number(s.get('ev_soc_pct')) else '—' }} %
+
+          **SOC accumulo** · {{ s.get('pv_battery_soc_pct') if is_number(s.get('pv_battery_soc_pct')) else '—' }} %
+          {% else %}
+          Stato del gateway non disponibile. Controlla collegamento e autorizzazione.
+          {% endif %}

@@ -1,0 +1,33 @@
+# Beta validation
+
+## Repeatable checks
+
+Use a disposable Python environment with `raspi-gateway/requirements.txt` installed and Node.js 22 or newer. Tests use synthetic data, temporary settings, simulated serial adapters and loopback HTTP. Keep production credentials and device environment variables unset. The hardware-free tests require no account or car.
+
+```bash
+python3 -B -m unittest discover -s tests -q
+node tests/test_dashboard_banner.js
+node tests/test_dashboard_boost.js
+node tests/test_ev3_storico_card.mjs
+bash -n raspi-gateway/install.sh
+python3 raspi-gateway/install_wizard.py --plan
+```
+
+## Local release checks · 2026-12-11
+
+- Linux under WSL, x86-64, Python 3.14. Disposable environment with actual Python packages, dependency check, all Python tests including simulated installer upgrade and rollback. The serial integration test starts a new gateway subprocess on loopback with a private Linux pseudo-terminal. It checks state B, 8 A requested, zero measured current, no write commands and no automatic intervention without a meter.
+- Windows, Python 3.13, mocked station and controller, authenticated loopback tests and dashboard checks. POSIX installation and Linux pseudo-terminal tests run on Linux.
+- Browser checks at 1260 and 390 CSS pixels with generated credentials and synthetic telemetry. Monitor mode shows only Stop and Refresh as available buttons. No external service or hardware required.
+- The package resolver found binary distributions for the Linux ARM64 CPython 3.11 target. Resolution on another host does not run the ARM binaries. The direct dependency versions are pinned. The transitive dependency graph is resolved at installation.
+- Home Assistant YAML, native entity references, REST contracts, Jinja syntax and the optional card are checked offline. Existing energy histories and tariffs are never shipped.
+
+## Required before recommending unattended operation
+
+These field checks remain open for the public beta. Use a separate compatible Pi and a clean HA instance. Do not migrate a running charging installation to test a release.
+
+- Verify a clean ARM64 install from the extracted archive including pip, systemd startup, permissions, reboot, upgrade and rollback. Confirm credentials survive upgrades and no station authorization is inherited.
+- Verify the physical serial devices and firmware, meter units, signs and phase assignment. Confirm monitoring observes a connected idle car without starting or stopping it. Test fault indications and manual recovery under supervision.
+- On a controlled test stand confirm correct response to missing, late and unavailable SDM measurements, concurrent stop and start requests, disconnection, restoration and emergency stop using independent observations. A software acknowledgement cannot guarantee actual load removal.
+- On a disposable HA instance verify the package, native dashboard and optional chart. Confirm that restarts, stale access flags, unavailable credentials and edits alone do not send charge commands. Check SOC and meter history with the site's own sensor mapping.
+
+The CI workflow is provided for future pushes. Local tests do not establish that a hosted CI run or a hardware trial has happened.
