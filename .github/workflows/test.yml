@@ -2,19 +2,86 @@ name: Public beta
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+
 permissions:
   contents: read
+
 jobs:
-  verify:
+  package:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ['3.11', '3.13']
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.build.outputs.artifact }}
+      commit: ${{ steps.build.outputs.commit }}
+      tag_object: ${{ steps.build.outputs.tag_object }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Build and verify reviewed Git blobs
+        id: build
+        run: |
+          echo "artifact=source-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python tools/build_release.py --tag "$GITHUB_REF_NAME" --release-notes
+            ref="refs/tags/$GITHUB_REF_NAME"
+            test "$(git cat-file -t "$ref")" = tag
+            test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+            echo "tag_object=$(git rev-parse "$ref")" >> "$GITHUB_OUTPUT"
+          else
+            python tools/build_release.py
+          fi
+          (cd dist && sha256sum --strict -c *.zip.sha256)
+          unzip -q dist/*.zip -d extracted
+      - name: Scan reachable history and extracted source with Gitleaks
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --strict -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/gitleaks" git --redact=100 --no-banner --log-opts=HEAD .
+          "$RUNNER_TEMP/gitleaks" dir --redact=100 --no-banner extracted
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    defaults:
+      run:
+        working-directory: verified
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          digest-mismatch: error
+      - name: Verify and extract the candidate
+        working-directory: .
+        run: |
+          sha256sum --strict -c *.zip.sha256
+          unzip -q *.zip
+          mv evcharge-legrand-*/ verified
+          (cd verified && sha256sum --strict -c SHA256SUMS)
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
@@ -24,14 +91,12 @@ jobs:
       - run: 'python -m pip install --only-binary=:all: -r raspi-gateway/requirements.txt'
       - run: python -m pip check
       - run: bash -n raspi-gateway/install.sh
-      - run: python raspi-gateway/install_wizard.py --plan
-      # The release fixture uses midnight in Europe/Rome. The gateway buckets
-      # HA statistics by the Pi's local date. Also verify the date in UTC.
+      - run: python -B raspi-gateway/install_wizard.py --plan
       - run: python -B -m unittest discover -s tests
         env:
           TZ: Europe/Rome
       - name: Check ISO and epoch statistics across local day boundaries
-        working-directory: raspi-gateway
+        working-directory: verified/raspi-gateway
         run: |
           python -B - <<'PY'
           import os, time
@@ -49,5 +114,38 @@ jobs:
       - run: node tests/test_dashboard_banner.js
       - run: node tests/test_dashboard_boost.js
       - run: node tests/test_ev3_storico_card.mjs
-      - run: python tools/build_release.py
-      - run: cd dist && sha256sum -c *.zip.sha256
+      - name: Check manifest again after testing
+        run: sha256sum --strict -c SHA256SUMS
+
+  publish:
+    needs: [package, verify]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          digest-mismatch: error
+      - name: Publish only the tested archive for the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.package.outputs.commit }}
+          TAG_OBJECT: ${{ needs.package.outputs.tag_object }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          zip="evcharge-legrand-$tag.zip"
+          test -s "$zip"
+          test -s release-notes.md
+          sha256sum --strict -c "$zip.sha256"
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$COMMIT"
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$TAG_OBJECT"
+          flags=()
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" "$zip" "$zip.sha256" --verify-tag \
+            --title "EVCharge Legrand $tag" --notes-file release-notes.md "${flags[@]}"

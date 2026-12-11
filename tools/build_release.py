@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a deterministic archive of the reviewed Git tree. No working files."""
 import argparse
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import re
@@ -8,7 +9,8 @@ import subprocess
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "evcharge-legrand-v0.1.0-beta.1"
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(alpha|beta|rc)\.{NUMBER})?")
 LIST = "docs/PACKAGE_ALLOWLIST.md"
 MANIFEST = "SHA256SUMS"
 PRIVATE = re.compile(
@@ -30,6 +32,33 @@ def require(ok, message):
 
 def digest(data):
     return sha256(data).hexdigest()
+
+
+def parse_tag(tag):
+    match = VERSION.fullmatch(tag)
+    require(match, "Expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N")
+    return bool(match[1])
+
+
+def version_at(head, tag):
+    tags = git("tag", "--points-at", head).decode().splitlines()
+    if tag is not None:
+        parse_tag(tag)
+        require(tag in tags, "The requested tag must exist and point at HEAD")
+        return tag
+    valid = [name for name in tags if VERSION.fullmatch(name)]
+    require(len(valid) <= 1, "Multiple release tags at HEAD, specify --tag")
+    return valid[0] if valid else f"dev-{head[:12]}"
+
+
+def release_notes(tag, files):
+    require(tag is not None, "Publishing notes requires an explicit --tag")
+    changelog = files.get("CHANGELOG.md", b"").decode()
+    sections = re.split(r"^## ", changelog, flags=re.MULTILINE)[1:]
+    matches = [s.partition("\n")[2].strip() for s in sections
+               if s.split() and s.split()[0] == tag]
+    require(len(matches) == 1 and matches[0], f"Need one nonempty CHANGELOG section for {tag}")
+    return matches[0]
 
 
 def validate(name, blob, allowed):
@@ -60,9 +89,13 @@ def validate(name, blob, allowed):
                     f"unpackaged link in {name}: {href}")
 
 
-def build(out):
+def build(out, tag=None, notes=False):
     require(not git("status", "--porcelain", "--untracked-files=no").strip(), "Commit tracked edits first")
     head = git("rev-parse", "HEAD").decode().strip()
+    version = version_at(head, tag)
+    package = f"evcharge-legrand-{version}"
+    stamp = int(git("show", "-s", "--format=%ct", head))
+    date = datetime.fromtimestamp(max(stamp, 315532800), timezone.utc).timetuple()[:6]
     raw = git("show", f"{head}:{LIST}").decode()
     names = raw.split("```text\n", 1)[1].split("\n```", 1)[0].splitlines()
     allowed = set(names)
@@ -80,20 +113,29 @@ def build(out):
         validate(name, data, allowed)
         files[name] = data
     files[MANIFEST] = "".join(f"{digest(blob)}  {name}\n" for name, blob in files.items()).encode()
+    body = release_notes(tag, files) if notes else None
     out.mkdir(parents=True, exist_ok=True)
-    target = out / (NAME + ".zip")
+    require(not any(out.iterdir()), "Use an empty output directory")
+    target = out / (package + ".zip")
     with ZipFile(target, "x", compression=ZIP_DEFLATED) as archive:
         for name, data in files.items():
-            entry = ZipInfo(f"{NAME}/{name}", date_time=(2026, 12, 11, 0, 0, 0))
+            entry = ZipInfo(f"{package}/{name}", date_time=date)
             entry.create_system = 3
             entry.external_attr = int(entries.get(name, ("100644",))[0], 8) << 16
             archive.writestr(entry, data, compress_type=ZIP_DEFLATED, compresslevel=9)
     with ZipFile(target) as archive:
         require(archive.testzip() is None and len(archive.infolist()) == len(files), "archive entries mismatch")
         for name, data in files.items():
-            require(archive.read(f"{NAME}/{name}") == data, f"content mismatch: {name}")
+            require(archive.read(f"{package}/{name}") == data, f"content mismatch: {name}")
     checksum = f"{digest(target.read_bytes())}  {target.name}\n"
     target.with_suffix(".zip.sha256").write_text(checksum, encoding="ascii", newline="\n")
+    if body:
+        url = f"https://github.com/zampix1/evcharge-legrand/blob/{tag}/docs"
+        body += (f"\n\n### Verified package\n\nDownload **{target.name}** and "
+                 f"**{target.name}.sha256**. [Verify and install]({url}/INSTALL.md) "
+                 f"on a separate test system. See [validation and open field checks]({url}/VALIDATION.md).\n"
+                 f"\nCommit: {head}\n\nSHA-256: {checksum.split()[0]}\n")
+        (out / "release-notes.md").write_text(body, encoding="utf-8", newline="\n")
     print(f"{head} | {len(allowed)} sources + {MANIFEST}")
     print(checksum.strip())
 
@@ -101,4 +143,7 @@ def build(out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
-    build(parser.parse_args().out)
+    parser.add_argument("--tag", help="Require this version tag at HEAD")
+    parser.add_argument("--release-notes", action="store_true", help="Require and export the tag's changelog entry")
+    args = parser.parse_args()
+    build(args.out, args.tag, args.release_notes)

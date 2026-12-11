@@ -3,7 +3,7 @@
 **Local monitoring and guarded charging for a compatible Green'Up wallbox.**
 Raspberry Pi · native KitCom USB · optional RS485 diagnostics · optional Home Assistant.
 
-**v0.1.0-beta.1** targets testers with a separate Raspberry Pi and a verified installation. This independent project is unaffiliated with Legrand, BTicino or any vehicle manufacturer. The dashboard and Home Assistant controls are in Italian. The installation guide is in English.
+**Public beta** for testers with a separate Raspberry Pi and a verified installation. This independent project is unaffiliated with Legrand, BTicino or any vehicle manufacturer. The dashboard and Home Assistant controls are in Italian. The installation guide is in English.
 
 ![Dashboard in monitor mode with simulated vehicle, station and meter readings](docs/dashboard.png)
 
@@ -23,7 +23,9 @@ The native driver was developed on a Green'Up installation. Compatibility across
 
 ## Start here
 
-From the repository root, preview settings without installing software or opening a serial device.
+Open [Releases](https://github.com/zampix1/evcharge-legrand/releases) and choose a beta. Download the `evcharge-legrand-v*.zip` asset and its matching `.zip.sha256` file. Follow the [archive verification steps](docs/INSTALL.md#verify-the-download) before installation.
+
+From the extracted directory, preview settings without installing software or opening a serial device.
 
 ```bash
 python3 raspi-gateway/install_wizard.py --plan
@@ -57,7 +59,7 @@ Vehicle and battery metadata ---+                    via REST
 - [Installation](docs/INSTALL.md) · [Control logic and sensor mapping](docs/SMART_CONTROL.md) · [API and diagnostics](docs/KITCOM_USB.md)
 - [Home Assistant](home-assistant/README.md) · [Troubleshooting](docs/PLAYBOOK.md) · [Security and reporting](SECURITY.md)
 - Manuali in italiano · [Uso quotidiano](docs/manuals/EVCHARGE_MANUALE_UTENTE_BASE.md) · [Soglie e modalità](docs/manuals/EVCHARGE_MANUALE_UTENTE_AVANZATO.md) · [Verifiche tecniche](docs/manuals/EVCHARGE_MANUALE_TECNICO.md)
-- [Release notes](CHANGELOG.md) · [Tests and open hardware checks](docs/VALIDATION.md) · [Build a verified archive](docs/PACKAGE.md)
+- [Release notes](CHANGELOG.md) · [Tests and open hardware checks](docs/VALIDATION.md) · [Release procedure](docs/PACKAGE.md)
 
 ## License
 

@@ -5,13 +5,26 @@
 Use a disposable Python environment with `raspi-gateway/requirements.txt` installed and Node.js 22 or newer. Tests use synthetic data, temporary settings, simulated serial adapters and loopback HTTP. Keep production credentials and device environment variables unset. The hardware-free tests require no account or car.
 
 ```bash
-python3 -B -m unittest discover -s tests -q
+TZ=Europe/Rome python3 -B -m unittest discover -s tests -q
 node tests/test_dashboard_banner.js
 node tests/test_dashboard_boost.js
 node tests/test_ev3_storico_card.mjs
 bash -n raspi-gateway/install.sh
 python3 raspi-gateway/install_wizard.py --plan
 ```
+
+## Hosted checks and release artifacts
+
+The Linux CI matrix runs the Python suite with `TZ=Europe/Rome`. A separate
+check compares ISO timestamps and epoch milliseconds in both UTC and
+Europe/Rome. The same instant can fall on different local dates. The test
+verifies that both formats contribute to the correct day's energy total.
+
+The release workflow scans for credentials and verifies the packaged source.
+For a published tag, repeat the [ZIP and manifest checks](INSTALL.md#verify-the-download)
+and run the commands above from the extracted directory. See the
+[release procedure](PACKAGE.md) for publication criteria and
+[GitHub Releases](https://github.com/zampix1/evcharge-legrand/releases) for available builds.
 
 ## Local release checks · 2026-12-11
 
@@ -30,4 +43,4 @@ These field checks remain open for the public beta. Use a separate compatible Pi
 - On a controlled test stand confirm correct response to missing, late and unavailable SDM measurements, concurrent stop and start requests, disconnection, restoration and emergency stop using independent observations. A software acknowledgement cannot guarantee actual load removal.
 - On a disposable HA instance verify the package, native dashboard and optional chart. Confirm that restarts, stale access flags, unavailable credentials and edits alone do not send charge commands. Check SOC and meter history with the site's own sensor mapping.
 
-The CI workflow is provided for future pushes. Local tests do not establish that a hosted CI run or a hardware trial has happened.
+Check the GitHub Actions run for the exact commit under review. A passing run covers software checks only. The field checks above require separate evidence.

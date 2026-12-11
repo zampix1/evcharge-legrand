@@ -1,4 +1,4 @@
-# Raspberry Pi installation · v0.1.0-beta.1
+# Raspberry Pi installation
 
 The gateway is a local service for a KitCom USB wallbox. This beta starts in
 **monitor mode** with charging commands blocked except for an authenticated
@@ -6,6 +6,26 @@ stop request. The installer neither starts the service nor enables it at boot.
 Use a trusted release and a separate test Pi. Do commissioning and updates
 outside a charging session, with the vehicle disconnected. The gateway assumes
 the wallbox is on L1. Leave control disabled on an unverified installation.
+
+## Verify the download
+
+Choose a tag on [GitHub Releases](https://github.com/zampix1/evcharge-legrand/releases).
+Save the packaged ZIP and its matching `.zip.sha256` file in a new, empty
+directory on the Pi. GitHub's automatic **Source code** downloads omit the
+generated manifest. Use the two assets whose names begin with `evcharge-legrand-v`.
+
+In that directory, run the following commands with Bash, `sha256sum` and `unzip`.
+
+```bash
+sha256sum -c evcharge-legrand-v*.zip.sha256 &&
+  unzip evcharge-legrand-v*.zip &&
+  cd evcharge-legrand-v*/ &&
+  sha256sum -c SHA256SUMS
+```
+
+The first check covers the archive. The second checks each extracted file
+against the manifest. Continue only if both checks pass. For the build steps
+and publication checks, see the [release procedure](PACKAGE.md).
 
 ## 1. Check the target
 

@@ -52,5 +52,6 @@ tests/test_evcharge_smart.py
 tests/test_install_contract.py
 tests/test_linux_serial.py
 tests/test_public_ha.py
+tests/test_release.py
 tools/build_release.py
 ```
