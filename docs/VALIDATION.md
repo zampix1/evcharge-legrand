@@ -28,6 +28,15 @@ and run the commands above from the extracted directory. See the
 
 ## Local release checks · 2026-12-11
 
+### Beta.3 regression coverage
+
+- Simulated manual requests are delayed across Stop, a second manual selection and an observed unplug. Loopback HTTP tests verify that old requests are rejected and a fresh manual session still works. A stalled settings write must leave Stop available.
+- The watchdog is exercised with a blocked log writer, a full queue, expired measurements and a failed first Stop. The retry must run while the writer remains blocked.
+- Fake serial replies cover unrelated, negative and contradictory acknowledgements, active current readback and the standby exception. Missing current is tested separately from measured zero. Browser and HA tests cover manual session handling and unsaved pauses.
+- POSIX installer tests simulate interrupted initialization, failed service reload, restoration of both release links, recovery with preserved credentials and refusal to upgrade while control is enabled. System commands and account creation are mocked.
+
+### Baseline checks
+
 - Linux under WSL, x86-64, Python 3.14. Disposable environment with actual Python packages, dependency check, all Python tests including simulated installer upgrade and rollback. The serial integration test starts a new gateway subprocess on loopback with a private Linux pseudo-terminal. It checks state B, 8 A requested, zero measured current, no write commands and no automatic intervention without a meter.
 - Windows, Python 3.13, mocked station and controller, authenticated loopback tests and dashboard checks. POSIX installation and Linux pseudo-terminal tests run on Linux.
 - Browser checks at 1260 and 390 CSS pixels with generated credentials and synthetic telemetry. Monitor mode shows only Stop and Refresh as available buttons. No external service or hardware required.

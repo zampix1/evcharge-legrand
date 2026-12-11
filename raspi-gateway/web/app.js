@@ -4,6 +4,7 @@ const state = {
   busy: false,
   stopping: false,
   commandVersion: 0,
+  manualSession: null,
   controlEnabled: false,
   profileEnabled: false,
   historyEnabled: false,
@@ -123,7 +124,8 @@ function commandExpectation(url, payload) {
     kind = "current"; fields = { amps: Number(payload.amps) };
   }
   if (!kind) return null;
-  const key = JSON.stringify([url, fields]);
+  // A later manual session must never reuse the outcome of an earlier request.
+  const key = JSON.stringify([url, fields, payload.manual_session]);
   const edits = Object.entries(EDIT_FIELDS).flatMap(([id, field]) => {
     const value = kind === "current" && id === "currentSlider" ? fields.amps : fields[field.field];
     return value == null ? [] : [{ id, value: Number(value), version: state.editVersions[id] || 0 }];
@@ -353,6 +355,9 @@ async function postJson(url, payload = {}) {
     });
     const data = await response.json();
     if (!response.ok || data.ok === false) {
+      if (url === "/api/control/stop" && (data.warning || data.pause_warning || data.pause_persisted === false)) {
+        showPauseWarning(data, true);
+      }
       const error = new Error(data.error || data.last_error || `HTTP ${response.status}`);
       error.commandRejected = true;
       throw error;
@@ -386,17 +391,51 @@ function manualTargetAmps() {
   return value;
 }
 
+function syncManualSession(data) {
+  const session = data?.mode === "manual" && data.ok !== false && data.safety_state !== "monitor_only"
+    && typeof data.manual_session === "string" && data.manual_session.trim() ? data.manual_session : null;
+  if (state.manualSession !== session && state.uncertainCommand?.kind === "current") state.uncertainCommand = null;
+  state.manualSession = session;
+}
+
+function manualRequest() {
+  if (!state.manualSession || state.stopping) throw new Error("Seleziona Manuale e attendi la conferma della modalità.");
+  return { amps: manualTargetAmps(), manual_session: state.manualSession };
+}
+
 function startWallbox() {
-  return postJson("/api/control/target-current", { amps: manualTargetAmps(), reason: "web_manual_start_wallbox" });
+  return postJson("/api/control/target-current", { ...manualRequest(), reason: "web_manual_start_wallbox" });
 }
 
 function stopWallbox() {
+  syncManualSession(null);
   return postJson("/api/control/stop", { reason: "web_manual_stop_wallbox" });
 }
 
 function applyCurrent() {
-  return postJson("/api/kitcom/current/set", { amps: manualTargetAmps(), command: "CC",
+  return postJson("/api/kitcom/current/set", { ...manualRequest(), command: "CC",
     dry_run: false, confirm: "KITCOM_CURRENT_WRITE", reason: "web_kitcom_set_live_current" });
+}
+
+// Keep an unsaved-pause warning visible through polling, network loss and reloads.
+// Only the flag is local. Access credentials and session IDs stay out of storage.
+function showPauseWarning(data, stopReply = false) {
+  const banner = $("pauseWarning");
+  if (!banner) return false;
+  const key = "evcharge.pauseUnsaved";
+  const failed = !!(data?.pause_warning || data?.pause_persisted === false || (stopReply && data?.warning));
+  const saved = data?.pause_persisted === true && !failed;
+  let visible = failed || (!saved && !banner.hidden && !!banner.textContent);
+  try {
+    if (failed) localStorage.setItem(key, "1");
+    if (saved) localStorage.removeItem(key);
+    if (!saved && localStorage.getItem(key) === "1") visible = true;
+  } catch { /* Browser storage is optional. The gateway also reports this condition. */ }
+  if (visible && (banner.hidden || !banner.textContent)) {
+    banner.textContent = "Pausa non salvata sul Raspberry. Dopo un riavvio può riprendere la modalità precedente. Verifica lo stato e la memoria del Raspberry. Per confermare la pausa ripeti Stop con i comandi abilitati.";
+  }
+  banner.hidden = !visible;
+  return failed;
 }
 
 async function getOptionalJson(url, timeoutMs = 8000) {
@@ -434,17 +473,24 @@ async function runCommand(label, callback) {
   try {
     const result = await callback();
     if (version !== state.commandVersion) return;
-    $("lastCommand").textContent = result && result.readback_confirmed ? `${label}: valore confermato` : `${label}: comando accettato`;
-    toast(result && result.readback_confirmed ? `${label}: confermato dalla lettura` : `${label}: conferma ricevuta`);
-    refreshAll().catch(() => {});
+    if (result?.mode && !stopping) syncManualSession(result);
+    const unsaved = showPauseWarning(result, stopping);
+    const message = unsaved ? `${label} · pausa non salvata`
+      : stopping && result?.pause_persisted === null ? "Stop accettato · nessuna pausa impostata"
+      : result?.readback_confirmed ? `${label} · valore confermato` : `${label} · comando accettato`;
+    setText("lastCommand", message);
+    toast(message, unsaved);
+    if (!stopping) refreshAll().catch(() => {});
     return result;
   } catch (error) {
     if (version !== state.commandVersion) return;
     $("lastCommand").textContent = error.ambiguous ? `${label}: esito non confermato` : `${label}: richiesta rifiutata`;
     toast(`${label}: ${error.message}`, true);
   } finally {
-    if (stopping) state.stopping = false;
-    else state.busy = false;
+    if (stopping) {
+      state.stopping = false;
+      refreshAll().catch(() => {});
+    } else state.busy = false;
     applyButtonState();
     if (activeButton) { activeButton.textContent = buttonLabel; activeButton.removeAttribute("aria-busy"); }
   }
@@ -489,8 +535,8 @@ function wallboxChargePresentation(control) {
   const code = useKitcomState
     ? String(rawKitcom.values && rawKitcom.values.state || (statusMatch && statusMatch[1]) || "").trim().toUpperCase() : "";
   const operational = Boolean(control && control.ok !== false && control.wallbox_operational === true && wallbox.connected !== false);
-  const instant = numberOrNull(wallbox.instant_current_a);
-  const powerW = numberOrNull(wallbox.ev_power_w);
+  const instant = operational ? numberOrNull(wallbox.instant_current_a) : null;
+  const powerW = operational ? numberOrNull(wallbox.ev_power_w) : null;
   const hasMeasurement = instant != null || powerW != null;
   // The gateway watts can be estimated from current; a present zero-current
   // reading takes precedence over an inconsistent power value.
@@ -500,10 +546,12 @@ function wallboxChargePresentation(control) {
   const connectedState = ["B", "C", "D", "E", "F", "G", "H", "I", "J"].includes(code);
   const plugged = !operational ? null : connectedState ? true : ["A", "S"].includes(code) ? false
     : typeof wallbox.ev_connected === "boolean" ? wallbox.ev_connected : null;
+  const unknownDraw = operational && !hasMeasurement && plugged !== false && !["I", "R", "Z"].includes(code);
   const sessionLabel = !operational ? "Stato non disponibile" : measuredDraw
-    ? `In carica${code ? ` · stato ${code}` : ""}` : code ? kitcomStateLabel(code)
+    ? `In carica${code ? ` · stato ${code}` : ""}`
+    : unknownDraw ? `Assorbimento non verificato${code ? ` (${code})` : ""}` : code ? kitcomStateLabel(code)
       : plugged === true ? "Auto collegata · in attesa" : plugged === false ? "Auto non collegata" : "Stato non confermato";
-  return { code, operational, charging, plugged, sessionLabel, activeState, hasMeasurement };
+  return { code, operational, charging, plugged, sessionLabel, activeState, hasMeasurement, unknownDraw, instant, powerW };
 }
 
 function mergeValues(target, source) {
@@ -650,12 +698,9 @@ function updateOperationalSummary(data) {
   const kitcomValues = kitcomValuesFromControl(data);
   const actuation = data.actuation_backend || (data.control_config && data.control_config.actuation_backend) || "--";
   const source = data.wallbox_operational_source || "none";
-  const stateLabel = wallboxChargePresentation(data).sessionLabel;
+  const { sessionLabel: stateLabel, instant: current, powerW } = wallboxChargePresentation(data);
   const mode = wallbox.mode || (data.wallbox_operational_source === "rs485_modbus" ? "Modbus" : "--");
-  const current = numberOrNull(wallbox.instant_current_a);
-  const powerKw = numberOrNull(wallbox.ev_power_w) != null
-    ? numberOrNull(wallbox.ev_power_w) / 1000
-    : current == null ? null : (current * 230) / 1000;
+  const powerKw = powerW === null ? null : powerW / 1000;
   const requested = requestedLimitFromControl(data);
   const effective = effectiveLimitFromControl(data, kitcomValues);
   const reason = data.target_reason || (data.decision && data.decision.reason) || "--";
@@ -689,6 +734,7 @@ function applyAccess(access) {
   const max = access?.max_amps;
   const valid = Number.isInteger(min) && Number.isInteger(max) && min >= 8 && min <= max && max <= 32;
   state.controlEnabled = configured && access?.control_enabled === true && valid;
+  if (!state.controlEnabled) syncManualSession(null);
   if (valid && (state.minAmps !== min || state.maxAmps !== max)) {
     state.minAmps = min;
     state.maxAmps = max;
@@ -705,7 +751,7 @@ function applyAccess(access) {
     : !configured ? "KitCom da configurare."
     : !valid ? "Limiti di corrente non validi."
     : state.controlEnabled ? "Controllo locale tramite KitCom." : "Comandi disattivati sul gateway.";
-  setText("accessHint", hint + limits + (state.controlEnabled ? "" : " Solo Stop disponibile."));
+  setText("accessHint", hint + limits + (state.controlEnabled ? "" : " In monitoraggio Stop richiede solo l’arresto."));
   $("accessCard").classList.toggle("enabled", state.controlEnabled);
   const guard = $("autopilotGuard");
   if (guard && !state.controlEnabled) guard.hidden = true;
@@ -732,7 +778,7 @@ function applyButtonState() {
     else if (button.id === "applyEvGridBoostBtn") button.disabled = locked || !state.evGridBoostAvailable;
     else if (button.id === "applyPvBatteryStartBtn") button.disabled = locked || !state.pvThresholdAvailable;
     else if (button.id === "applyEvLowSocStartBtn") button.disabled = locked || !state.evThresholdAvailable;
-    else if (button.id === "startBtn" || button.id === "applyCurrentBtn") button.disabled = locked || offline;
+    else if (button.id === "startBtn" || button.id === "applyCurrentBtn") button.disabled = locked || offline || !state.manualSession;
     else button.disabled = locked;
   });
   for (const id of Object.keys(EDIT_FIELDS)) {
@@ -750,6 +796,7 @@ function applyButtonState() {
 }
 
 function markWallboxOffline() {
+  syncManualSession(null);
   state.wallboxOperational = false;
   if (document.body) {
     document.body.classList.remove("is-charging", "is-online");
@@ -759,10 +806,10 @@ function markWallboxOffline() {
   setText("connectionText", "offline");
   setText("heroSubtitle", "Wallbox non raggiungibile");
   for (const id of ["heroBackend", "heroWallbox", "heroMode", "heroCurrent", "heroPower",
-      "heroSetpoint", "instantCurrent", "ternaLive", "estimatedPower", "settingCurrent", "modeValue"]) {
+      "heroSetpoint", "instantCurrent", "ternaLive", "estimatedPower", "settingCurrent", "modeValue", "opsCurrent", "opsPower"]) {
     setText(id, "--");
   }
-  if (document.body) drawGauge(0, 0);
+  if (document.body) drawGauge(null, null);
   applyButtonState();
 }
 
@@ -776,12 +823,12 @@ function updateOperationalWallbox(data) {
   const wallbox = data.wallbox || {};
   const rawKitcom = wallbox.raw && wallbox.raw.kitcom ? wallbox.raw.kitcom : {};
   const charge = wallboxChargePresentation(data);
-  const operational = Boolean(data.wallbox_operational);
+  const operational = charge.operational;
   const source = data.wallbox_operational_source || wallbox.mode || "none";
   state.wallboxOperational = operational;
   state.operationalSource = source;
   state.backend = data.actuation_backend || state.backend;
-  state.wallboxSetpoint = Number.isFinite(Number(wallbox.setpoint_a)) ? Number(wallbox.setpoint_a) : state.wallboxSetpoint;
+  state.wallboxSetpoint = operational ? numberOrNull(wallbox.setpoint_a) : null;
 
   if (!operational) {
     markWallboxOffline();
@@ -799,13 +846,9 @@ function updateOperationalWallbox(data) {
   setText("heroSubtitle", "Wallbox connessa");
 
   const sessionLabel = charge.sessionLabel;
-  const instant = Number(wallbox.instant_current_a);
-  const setpoint = Number(wallbox.setpoint_a);
-  const estimatedKw = Number.isFinite(Number(wallbox.ev_power_w))
-    ? Number(wallbox.ev_power_w) / 1000
-    : Number.isFinite(instant)
-      ? (instant * 230) / 1000
-      : 0;
+  const { instant, powerW } = charge;
+  const setpoint = state.wallboxSetpoint;
+  const estimatedKw = powerW === null ? null : powerW / 1000;
   const mode = rawKitcom.decoded && rawKitcom.decoded.fm && rawKitcom.decoded.fm.label
     ? rawKitcom.decoded.fm.label
     : wallbox.mode || "--";
@@ -827,7 +870,7 @@ function updateOperationalWallbox(data) {
     $("sliderValue").textContent = $("currentSlider").value;
   }
   document.body.classList.toggle("is-charging", charge.charging);
-  drawGauge(Number.isFinite(instant) ? instant : 0, Number.isFinite(setpoint) ? setpoint : 0);
+  drawGauge(instant, setpoint);
   applyButtonState();
 }
 
@@ -868,7 +911,7 @@ function updateAutopilotIndicators(control) {
     else owner.textContent = "manuale";
   }
   if (guard) {
-    guard.hidden = !(state.controlEnabled && autoActive && overrideS <= 0 && mode !== "safe");
+    guard.hidden = !state.controlEnabled || !!state.manualSession;
     setText("autopilotGuardMode", mode);
   }
 }
@@ -882,9 +925,7 @@ function heroBannerPresentation(control) {
       control && control.error ? control.error : "Nessuna risposta dal Raspberry");
   }
   const wallbox = control.wallbox || {};
-  const instant = numberOrNull(wallbox.instant_current_a);
-  const powerW = numberOrNull(wallbox.ev_power_w);
-  const { code, operational, plugged, charging, activeState, hasMeasurement } = wallboxChargePresentation(control);
+  const { code, operational, plugged, charging, activeState, unknownDraw, instant, powerW } = wallboxChargePresentation(control);
   const reason = control.target_reason || (control.decision && control.decision.reason) || "";
   const safety = control.safety_state || "ok";
   const mode = control.effective_mode || control.mode;
@@ -904,10 +945,11 @@ function heroBannerPresentation(control) {
   if (safety === "monitor_only") {
     const title = !operational ? "Collegamento wallbox da verificare"
       : charging ? "In carica · monitoraggio"
+      : unknownDraw ? "Assorbimento non verificato"
       : plugged === true ? "Auto collegata · in attesa"
       : plugged === false ? "Auto non collegata" : "Stato auto non confermato";
     return result("idle", title,
-      "Il gateway osserva la wallbox. Il controllo automatico e le protezioni software sono disattivati. Stop richiede una conferma dalla wallbox.");
+      "Controllo automatico e protezioni software disattivati. Stop richiede solo l’arresto. In monitoraggio non viene salvata alcuna pausa.");
   }
   // Genuine electrical protection always outranks a cached charging indication.
   if (safety === "hard_limit" || /^hard_limit_/.test(reason)) {
@@ -919,6 +961,8 @@ function heroBannerPresentation(control) {
       "Dati elettrici mancanti, scaduti o non validi: il controller mantiene l’arresto di sicurezza fino al ripristino.");
   }
   if (mode === "safe" || safety === "safe") {
+    if (!operational || unknownDraw) return result("warn", "Pausa richiesta · arresto da verificare",
+      "Manca la misura locale. Controlla la corrente sulla wallbox.");
     return result("idle", charging ? "Pausa richiesta · arresto in corso" : "Ricarica in pausa",
       "La ripartenza automatica è sospesa. Premi Raspi Auto per riprendere; le protezioni restano attive.");
   }
@@ -933,6 +977,9 @@ function heroBannerPresentation(control) {
   if (!["ok", "unknown", "cooldown", "guardrail"].includes(safety)) {
     return result("warn", "Stato di sicurezza da verificare", `Il controller segnala: ${safety}.`);
   }
+  if (unknownDraw) return result("warn", activeState
+    ? "Erogazione indicata · misura da verificare" : "Assorbimento non verificato",
+    "Mancano le misure locali di corrente e potenza. Verifica lo stato sulla wallbox.");
   if (safety === "guardrail" || /waiting_guardrail$/.test(reason)) {
     return result("warn", "In attesa di margine elettrico",
       "Il controller attende che i limiti di rete e L1 consentano la ricarica.");
@@ -965,8 +1012,7 @@ function heroBannerPresentation(control) {
       `Il controller attende prima di avviare nuovamente la carica.${remaining}`);
   }
   if (activeState) {
-    return result("warn", hasMeasurement
-      ? "Erogazione indicata · corrente non rilevata" : "Erogazione indicata · misura da verificare",
+    return result("warn", "Erogazione indicata · corrente non rilevata",
       "Lo stato KitCom indica erogazione, ma le misure locali non confermano assorbimento. Attendo una nuova lettura.");
   }
   if (code === "C") {
@@ -1001,6 +1047,8 @@ function updateHeroBanner(control) {
 }
 
 function updateSmartControl(data) {
+  showPauseWarning(data);
+  syncManualSession(data);
   if (!data || data.ok === false) {
     state.pvThresholdAvailable = false;
     state.evThresholdAvailable = false;
@@ -1100,7 +1148,8 @@ function updateSmartControl(data) {
   if (mode === "manual") $("smartManualBtn").classList.add("active");
   updateOperationalSummary(data);
   updateOperationalWallbox(data);
-  updateKitcomModeSnapshot((data.wallbox && data.wallbox.raw && data.wallbox.raw.kitcom) || data.kitcom || {});
+  updateKitcomModeSnapshot((data.wallbox && data.wallbox.raw && data.wallbox.raw.kitcom) || data.kitcom || {},
+    wallboxChargePresentation(data).unknownDraw);
 }
 
 function updateKitcomCurrent(data) {
@@ -1145,7 +1194,7 @@ function kitcomInitializedText(initialized) {
   return "--";
 }
 
-function updateKitcomModeSnapshot(data) {
+function updateKitcomModeSnapshot(data, unknownDraw = false) {
   if (!data || data.ok === false) {
     setText("kitcomMode", "--");
     setText("kitcomInitialized", "--");
@@ -1166,7 +1215,7 @@ function updateKitcomModeSnapshot(data) {
   setText("kitcomMode", fm.label ? `${fm.label} (${values.fm})` : values.fm == null ? "--" : `FM ${values.fm}`);
   setText("kitcomInitialized", kitcomInitializedText(initialized));
   setText("kitcomModbus", modbusLine);
-  setText("kitcomStateLabel", kitcomStateLabel(values.state));
+  setText("kitcomStateLabel", unknownDraw ? `Stato ${values.state || "--"} · misura assente` : kitcomStateLabel(values.state));
   setText("kitcomError", ["R", "Z"].includes(values.state)
     ? "Controllare la stazione · stato " + values.state : kitcomError.label || values.error || "--");
 }
@@ -1214,11 +1263,14 @@ function drawGauge(current, setting) {
   ctx.arc(cx, cy, radius, start, end);
   ctx.stroke();
 
-  ctx.strokeStyle = current > 0.5 ? "#8dff72" : "#22e7ff";
-  ctx.beginPath();
-  ctx.arc(cx, cy, radius, start, valueAngle);
-  ctx.stroke();
+  if (current != null) {
+    ctx.strokeStyle = current > 0.5 ? "#8dff72" : "#22e7ff";
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, start, valueAngle);
+    ctx.stroke();
+  }
 
+  if (setting == null) return;
   const sx = cx + Math.cos(settingAngle) * radius;
   const sy = cy + Math.sin(settingAngle) * radius;
   ctx.fillStyle = "#ffb84c";
@@ -1574,11 +1626,13 @@ function showControlUnavailable(error) {
 }
 
 function refreshAll(force = false) {
+  if (state.stopping) return Promise.resolve();
   // Reserve browser connections for control: it is always dispatched first.
   // Passive work starts after that response, with at most two fetches in flight.
   force = force === true;
 
   return refreshLane("live", async () => {
+    const version = state.commandVersion;
     const renderControl = (control) => {
       updateSmartControl(control);
       updateHeroBanner(control);
@@ -1586,11 +1640,15 @@ function refreshAll(force = false) {
     };
     const results = await Promise.allSettled([
       getJsonAllowFalse("/api/control/status", 8000).then((control) => {
+        // A poll started before a command must not restore an expired manual
+        // session or clear a more recent unsaved-pause warning.
+        if (version !== state.commandVersion || state.stopping) return;
         if (control.ok === false) { showControlUnavailable(new Error(control.error || "Stato non disponibile")); return; }
         state.lastLiveControl = control;
         state.lastLiveControlAt = Date.now();
         renderControl(control);
       }, (error) => {
+        if (version !== state.commandVersion || state.stopping) return;
         showControlUnavailable(error);
         throw error;
       }).finally(() => refreshPassivePanels(force)),
@@ -1669,11 +1727,12 @@ function bindControls() {
 
 window.addEventListener("resize", () => {
   const sliderSetting = Number($("currentSlider").value);
-  drawGauge(Number($("instantCurrent").textContent) || 0, Number.isFinite(sliderSetting) ? sliderSetting : 16);
+  drawGauge(numberOrNull($("instantCurrent").textContent), state.wallboxOperational ? sliderSetting : null);
   drawSolarFollow();
 });
 
 bindControls();
+showPauseWarning(null);
 setInterval(refreshTripProfile, 15000);
 refreshAll().catch((error) => toast(error.message, true));
 setInterval(() => {

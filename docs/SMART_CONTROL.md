@@ -13,6 +13,10 @@
 
 STOP requests immediate withdrawal of authorization. In commissioned mode it also latches pause. A failed serial response leaves the physical outcome uncertain. Confirm the result at the station. A software stop is not electrical isolation.
 
+Select **Manuale** before starting or applying a live current from the web dashboard. Each manual selection creates a [new session](KITCOM_USB.md#manual-control-and-stop). Stop, a different selection, an observed unplug or a controller restart invalidates earlier requests. Clients must discard old session IDs. An HA Primary integration continues to use its own mode and source.
+
+When storage fails, a Stop can reach the station while the pause exists only in memory. Treat a pause warning as unresolved until the pause is saved. The gateway may reload the last saved mode on restart. In monitor mode Stop requests withdrawal without storing a pause.
+
 ## Electrical inputs
 
 Only the native SDM path supplies critical measurements in the public runtime. The encrypted ESPHome API must expose these sensor names (matched case-insensitively).
@@ -28,6 +32,8 @@ Only the native SDM path supplies critical measurements in the public runtime. T
 Use one unambiguous reading for each name. Unit conversion and wiring polarity are site-specific. Verify readings at idle and under known load, including the sign during export. The current model assumes charging on **L1 only**. Never use derived inverter load, import or export in place of the meter.
 
 Critical inputs retain their own sample times. A newly published import template, HA heartbeat or inverter value cannot renew a missing phase measurement. The watchdog uses the stricter of the configured timeout and 15 seconds. A separate ESPHome reconnect after stale telemetry is not extra permission to charge.
+
+The age ceiling applies to meter samples. The time to actual load removal also depends on scheduling, serial access, station response and the vehicle. The watchdog captures the triggering sample in memory and requests Stop before submitting its log event. The log writer has a 256-entry queue. If storage stalls or fails, records can be dropped. Full and compact status expose the `log_dropped` counter for this process. Use event timestamps when inspecting the recorded order.
 
 The controller checks site limits, measured load and projected additional draw before starting or increasing current. It checks again at the serial boundary. During a loss of electrical telemetry the controller can request STOP. Recovery needs fresh measurements and stable headroom after the lockout. In Auto a new start is possible when the charging policy also permits it. Manual operation can require a new explicit request. A gateway outage removes this software supervision.
 

@@ -241,9 +241,44 @@ test("active native state without measured draw does not animate or claim chargi
     data.wallbox.instant_current_a = current; data.wallbox.ev_power_w = current;
     context.updateOperationalWallbox(data);
     assert.equal(context.document.body.classList.contains("is-charging"), false);
-    assert.equal(nodes.get("heroSession").textContent, "Erogazione indicata (E)");
+    assert.equal(nodes.get("heroSession").textContent, current === null ? "Assorbimento non verificato (E)" : "Erogazione indicata (E)");
     assert.doesNotMatch(nodes.get("chargeStatus").textContent, /In carica/);
   }
+});
+test("missing local current and power do not become zero, waiting or charging", () => {
+  for (const code of ["B", "C", "J", "E"]) {
+    const data = withKitcom(code);
+    data.wallbox.instant_current_a = null;
+    data.wallbox.ev_power_w = null;
+    context.updateSmartControl(data);
+    for (const id of ["heroSession", "chargeStatus", "opsWallboxState", "kitcomStateLabel"]) {
+      assert.doesNotMatch(nodes.get(id).textContent, /in carica|attesa/i, id);
+    }
+    for (const id of ["heroCurrent", "instantCurrent", "ternaLive", "opsCurrent", "heroPower", "estimatedPower", "opsPower"]) {
+      assert.match(nodes.get(id).textContent, /^--/, id);
+    }
+    assert.doesNotMatch(banner(data).headText, /in carica|attesa/i);
+    data.safety_state = "monitor_only";
+    assert.equal(banner(data).headText, "Assorbimento non verificato");
+    data.safety_state = "safe";
+    assert.match(banner(data).headText, /arresto da verificare/);
+  }
+});
+test("watts remain available without inventing amperage, including during monitor mode", () => {
+  const data = withKitcom("C");
+  data.wallbox.instant_current_a = null;
+  data.wallbox.ev_power_w = 3550;
+  context.updateOperationalWallbox(data);
+  context.updateOperationalSummary(data);
+  assert.equal(nodes.get("heroCurrent").textContent, "-- A");
+  assert.equal(nodes.get("heroPower").textContent, "3.55 kW");
+  assert.equal(nodes.get("opsPower").textContent, "3.55 kW");
+  assert.match(nodes.get("heroSession").textContent, /^In carica/);
+  data.safety_state = "monitor_only";
+  assert.match(banner(data).headText, /^In carica/);
+  data.wallbox_operational = false;
+  context.updateOperationalSummary(data);
+  assert.equal(nodes.get("opsPower").textContent, "-- kW");
 });
 test("gateway error removes an earlier charging animation and session label", () => {
   for (const data of [null, {ok: false, error: "timeout"}]) {

@@ -13,6 +13,8 @@ views:
                 name: Stato locale
               - entity: sensor.evcharge_current
                 name: Corrente rilevata
+              - entity: sensor.evcharge_power
+                name: Potenza wallbox
               - entity: sensor.evcharge_gateway
                 name: Modalità impostata
               - entity: sensor.evcharge_grid
@@ -20,7 +22,7 @@ views:
               - entity: sensor.evcharge_access
                 name: Comandi gateway
           - type: button
-            name: Stop e pausa automatica
+            name: Stop wallbox
             icon: mdi:stop-circle-outline
             icon_height: 42px
             tap_action:
@@ -28,7 +30,20 @@ views:
               perform_action: script.evcharge_stop
           - type: markdown
             content: |
-              **Stop** richiede l’arresto e mantiene la pausa fino a un cambio modalità. Richiede l’autorizzazione del gateway. Verifica la corrente dopo il comando.
+              {% set g = 'sensor.evcharge_gateway' %}
+              {% if state_attr(g, 'pause_persisted') is false or state_attr(g, 'pause_warning') %}
+              **Attenzione · Pausa non salvata sul Raspberry.** Al riavvio può riprendere la modalità precedente. Verifica la memoria e ripeti Stop con i comandi abilitati.
+
+              {% endif %}
+              {% if state_attr(g, 'safety_state') == 'monitor_only' or is_state('sensor.evcharge_access', 'disabled') %}
+              **Monitoraggio** · Stop richiede solo l’arresto. Nessuna pausa viene salvata.
+              {% elif is_state('sensor.evcharge_access', 'enabled') %}
+              **Controllo abilitato** · Stop richiede l’arresto e il salvataggio della pausa.
+              {% if has_value(g) and state_attr(g, 'pause_persisted') is true %}**Pausa salvata.**{% endif %}
+              {% else %}
+              **Permessi da verificare.** Stop richiede l’autorizzazione del gateway.
+              {% endif %}
+              Verifica la corrente sulla wallbox dopo il comando.
           - type: conditional
             conditions:
               - condition: state

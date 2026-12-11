@@ -176,11 +176,16 @@ the gateway service itself does not confirm that charging has stopped.
 
 ## 5. Upgrade or roll back
 
-Outside a charging session, return to monitoring, stop the service and run
-the installer from the new trusted release.
+Finish charging and disconnect the vehicle. Stop the service and set
+`EVCHARGE_CONTROL_ENABLED=0` in the private environment file. Both upgrade
+and rollback check this before switching releases. They reject a missing,
+duplicate or ambiguous flag, or multiline shell syntax. Use a single literal
+flag line and one setting per line. Leave both existing credentials in place.
+Run the installer from the new trusted release.
 
 ```bash
 sudo systemctl stop evcharge-gateway
+sudoedit /etc/evcharge-gateway/evcharge_control.env
 sudo bash raspi-gateway/install.sh --upgrade
 sudo systemctl start evcharge-gateway
 curl -u evcharge http://127.0.0.1:8080/api/access
@@ -194,13 +199,44 @@ with `sudo journalctl -u evcharge-gateway -n 50 --no-pager` if startup fails.
 
 ```bash
 sudo systemctl stop evcharge-gateway
+sudoedit /etc/evcharge-gateway/evcharge_control.env
 sudo bash raspi-gateway/install.sh --rollback
 sudo systemctl start evcharge-gateway
 ```
 
 Rollback switches to the previous local code, virtual environment and unit.
-Both operations preserve runtime settings, credentials and logs. They do
-not undo local setting changes or turn control back off automatically. For a
-schema mismatch, inspect the matching private backup with the service stopped
+Both operations preserve runtime settings, credentials and logs. Check
+`/api/access` after restart and repeat the commissioning review in section 4
+before opting back into control. For a schema mismatch, inspect the matching
+private backup with the service stopped
 and restore reviewed settings separately. Keep the prior release until
 monitoring checks pass. No old releases or backups are deleted automatically.
+
+## 6. Recover an interrupted installation
+
+If a fresh installation stops while staging Python packages, fix the error
+and rerun the original command. The wizard creates a private recovery record
+at `/opt/evcharge-gateway/.pending.json` before making any account, configuration
+or release changes. Keep this file private. During first installation it
+contains the generated credentials, the initial settings and an identifier
+for the new system account. Successful completion removes it.
+
+If the wizard reports a pending operation, leave the vehicle disconnected and
+the service stopped. Use the same verified release and run the following command.
+
+```bash
+sudo bash raspi-gateway/install.sh --recover
+```
+
+For a fresh installation, recovery completes the staged installation using
+the same generated credentials. It refuses to adopt an unrelated service
+account or replace changed private files. For an interrupted upgrade or
+rollback it restores the original unit and both release links. The installer
+also attempts this restoration immediately if the switch fails. If the
+system manager remains unavailable, correct that problem and run
+`--recover` again. Recovery never starts the service.
+
+If the wizard reports a conflict or no valid record, leave the service
+stopped and inspect the local files and backups before proceeding. Avoid
+deleting accounts, credentials or release links to bypass these checks.
+Once recovery succeeds, repeat the monitor checks in section 3.

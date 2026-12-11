@@ -671,7 +671,7 @@ class KitComTests(unittest.TestCase):
                 "CC?": ["CC:08"],
                 "CCS?": ["CCS:20"],
                 "CCEl?": ["CCEl:20"],
-                "CAUOK": ["CAUOK"],
+                "CAUOK": ["CAU:1"],
                 "CAUNOK": ["CAU:0"],
             }
         )
@@ -1009,6 +1009,63 @@ class KitComTests(unittest.TestCase):
         self.assertEqual(state["max_active"], 1)
 
 
+class ChargeAcknowledgementTests(unittest.TestCase):
+    def setUp(self) -> None:
+        reader = patch.object(KitComClient, "_read_lines", read_available_fake_lines)
+        reader.start()
+        self.addCleanup(reader.stop)
+
+    def test_start_and_stop_reject_unrelated_refused_or_conflicting_replies(self):
+        for authorize, command, expected, opposite in (
+            (True, "CAUOK", "CAU:1", "CAU:0"), (False, "CAUNOK", "CAU:0", "CAU:1")
+        ):
+            for reply in ([], [command], ["NAK"], ["State:C"], [opposite], ["X" + expected],
+                          [expected + "0"], ["NAK", expected], [expected, "Error:2"],
+                          [expected, opposite], [opposite, expected], [opposite + " " + expected]):
+                with self.subTest(command=command, reply=reply):
+                    fake = FakeSerial({command: reply, "State?": ["State:B"]})
+                    service = KitComStatusService("COM1", serial_factory=lambda *_: fake)
+                    result = service.set_charge_authorization(
+                        authorized=authorize, dry_run=False, confirm=KITCOM_AUTH_WRITE_CONFIRM)
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["writes"][0]["ok"])
+                    self.assertIn("expected " + expected, result["last_error"])
+                    self.assertEqual(fake.writes.count(command), 1)
+                    if not authorize:
+                        self.assertEqual(fake.writes, ["RaspberryPiModeOK", "CAUNOK"])
+
+    def test_live_current_requires_matching_field_and_value_even_if_poll_matches(self):
+        for field in ("CC", "CCS", "CCEl"):
+            ack = field + ":08"
+            for reply in ([], ["NAK"], ["CCI:8"], ["State:E"], ["X" + ack],
+                          [field + ":8.0"], [field + ":16"], ["NACK", ack],
+                          [field + ":16", ack], [ack + " " + field + ":16"]):
+                with self.subTest(field=field, reply=reply):
+                    fake = FakeSerial({"State?": ["State:E"], field + "?": [ack], ack: reply})
+                    service = KitComStatusService("COM1", serial_factory=lambda *_: fake)
+                    result = service.set_current(amps=8, command=field, dry_run=False,
+                                                 confirm=KITCOM_CURRENT_WRITE_CONFIRM)
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["writes"][0]["ok"])
+                    self.assertIn("expected " + ack, result["last_error"])
+                    self.assertEqual(fake.writes.count(ack), 1)
+
+    def test_live_current_confirms_dedicated_readback_and_accepts_unpadded_value(self):
+        for readback, success in ((["CC:8 CCI:7.8"], True), (["CC:08"], True),
+                                  ([], False), (["CCS:08"], False), (["CC:16"], False),
+                                  (["CC:16 CC:08"], False)):
+            with self.subTest(readback=readback):
+                fake = FakeSerial({"State?": ["State:E"], "CC:08": ["CC:8 CCI:7.8"],
+                                   "CC?": readback, "CCS?": ["CC:08"]})
+                service = KitComStatusService("COM1", serial_factory=lambda *_: fake)
+                result = service.set_current(amps=8, command="CC", dry_run=False,
+                                             confirm=KITCOM_CURRENT_WRITE_CONFIRM)
+                self.assertTrue(result["writes"][0]["ok"])
+                self.assertEqual(result["ok"], success)
+                if not success:
+                    self.assertIn("readback", result["last_error"])
+
+
 class PreparedStartTests(unittest.TestCase):
     def setUp(self) -> None:
         self.reader = patch.object(KitComClient, "_read_lines", read_available_fake_lines)
@@ -1040,6 +1097,7 @@ class PreparedStartTests(unittest.TestCase):
     def test_acknowledged_target_survives_standby_readback_32_once(self) -> None:
         for amps in (8, 16):
             with self.subTest(amps=amps):
+                self.fake.responses["CAUOK"] = [f"CAU:1 CC:{amps:02d} State:C"]
                 prepared = self.prepare(amps)
                 self.assertTrue(prepared["ok"])
                 self.assertEqual(prepared["after"]["values"]["cc"], "32")
@@ -1067,7 +1125,8 @@ class PreparedStartTests(unittest.TestCase):
                 self.assertIsNone(self.service._prepared_start_local.evidence)
 
     def test_prepare_requires_exact_current_ack(self) -> None:
-        for response in ([], ["NAK"], ["State:B"], ["CC:32"], ["CCS:08"], ["CC:8.5"]):
+        for response in ([], ["NAK"], ["State:B"], ["CC:32"], ["CCS:08"], ["CC:8.5"],
+                         ["NAK CC:08"], ["CC:32 CC:08"], ["CC:08", "CC:32"]):
             with self.subTest(response=response):
                 self.fake.responses["CC:08"] = response
                 result = self.prepare()
@@ -1076,6 +1135,15 @@ class PreparedStartTests(unittest.TestCase):
                 self.assertIsNone(self.service._prepared_start_local.evidence)
                 self.assertFalse(self.authorize()["ok"])
                 self.assertNotIn("CAUOK", self.fake.writes)
+
+    def test_start_with_conflicting_current_consumes_preparation(self):
+        self.assertTrue(self.prepare()["ok"])
+        self.fake.responses["CAUOK"] = ["CAU:1 CC:32 State:C"]
+        result = self.authorize()
+        self.assertFalse(result["ok"])
+        self.assertIn("contradicts prepared current", result["last_error"])
+        self.assertFalse(self.authorize()["ok"])
+        self.assertEqual(self.fake.writes.count("CAUOK"), 1)
 
     def test_other_thread_cannot_consume_prepared_target(self) -> None:
         self.assertTrue(self.prepare()["ok"])

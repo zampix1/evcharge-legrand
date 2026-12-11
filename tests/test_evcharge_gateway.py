@@ -101,6 +101,19 @@ class NativeWallboxReaderTests(unittest.TestCase):
         self.assertEqual(snapshot.raw["operational_source"], "kitcom_usb")
         self.assertNotIn("ble_gateway", snapshot.raw)
 
+    def test_native_authorization_without_a_measurement_is_not_zero_or_charging(self):
+        for value in (None, "bad", "NaN", "inf", "-1", "0"):
+            with self.subTest(value=value):
+                values = {"state": "C", "cc": "16"}
+                if value is not None:
+                    values["cci"] = value
+                self.kitcom.current_snapshot.return_value["values"] = values
+                snapshot = make_wallbox_reader(self.kitcom, None)(ControlConfig(), 230)
+                self.assertTrue(snapshot.ev_connected)
+                self.assertFalse(snapshot.charging)
+                self.assertEqual(snapshot.instant_current_a, 0.0 if value == "0" else None)
+                self.assertEqual(snapshot.ev_power_w, 0.0 if value == "0" else None)
+
     def test_native_cache_expires_after_thirty_seconds(self) -> None:
         with patch("evcharge_gateway.time.time", return_value=1000):
             self.read(ControlConfig(), 230)
@@ -252,10 +265,22 @@ class NativeHTTPTests(unittest.TestCase):
     def test_live_current_still_enters_smart_admission_context(self) -> None:
         self.kitcom.set_current.return_value = {"ok": True}
         self.smart.current_actuation.return_value = nullcontext()
-        payload = {"amps": 16, "command": "CC", "apply": True, "confirm": "test-only"}
+        self.smart.manual_epoch.return_value = 7
+        payload = {"amps": 16, "command": "CC", "apply": True, "confirm": "test-only", "manual_session": "test"}
         self.assertEqual(self.request("/api/kitcom/current/set", payload)[0], 200)
-        self.smart.current_actuation.assert_called_once_with(16, admission_at_wire_only=False)
+        self.assertEqual(self.smart.manual_epoch.call_count, 2)
+        self.smart.manual_epoch.assert_called_with("test")
+        self.smart.current_actuation.assert_called_once_with(16, expected_epoch=7, admission_at_wire_only=False)
         self.assertFalse(self.kitcom.set_current.call_args.kwargs["dry_run"])
+
+    def test_stop_during_live_readback_suppresses_stale_success(self):
+        self.smart.manual_epoch.side_effect = [7, None]
+        self.kitcom.set_current.return_value = {"ok": True}
+        self.smart.current_actuation.return_value = nullcontext()
+        code, result = self.request("/api/kitcom/current/set", {
+            "amps": 16, "command": "CC", "apply": True, "manual_session": "test", "confirm": "test-only"})
+        self.assertEqual(code, 409)
+        self.assertFalse(result["ok"])
 
 
 if __name__ == "__main__":

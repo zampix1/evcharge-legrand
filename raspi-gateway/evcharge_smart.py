@@ -4,7 +4,9 @@ import asyncio
 import json
 import math
 import os
+import queue
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -295,8 +297,8 @@ class WallboxSnapshot:
     general_status: str = "unknown"
     mode: str = "unknown"
     setpoint_a: int | None = None
-    instant_current_a: float = 0.0
-    ev_power_w: float = 0.0
+    instant_current_a: float | None = None
+    ev_power_w: float | None = None
     ev_connected: bool | None = None
     charging: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
@@ -1301,12 +1303,18 @@ def compute_decision(
         else:
             return ControlDecision(reason="ha_primary_waiting_for_targets", source="HA", details=details)
     if mode == "safe":
-        if wallbox.charging:
+        if wallbox.charging or wallbox.status in {"KitComState:C", "KitComState:E"}:
             return ControlDecision(action="stop", reason="safe_mode_stop", safety_state="safe", source="SAFETY", details=details)
         return ControlDecision(reason="safe_mode_idle", safety_state="safe", source="SAFETY", details=details)
 
     if wallbox.ev_connected is False:
         return ControlDecision(reason="ev_not_connected", details=details)
+
+    # Native authorization and measured draw are independent. Do not send
+    # another start while an authorized vehicle is waiting for current.
+    if wallbox.status in {"KitComState:C", "KitComState:E"} and not wallbox.charging:
+        return ControlDecision(reason="wallbox_current_unknown" if wallbox.instant_current_a is None
+                               else "wallbox_waiting_for_draw", may_increase=False, details=details)
 
     if grid_total is None:
         return ControlDecision(reason="grid_total_unavailable", safety_state="sensor_incomplete", may_increase=False, details=details)
@@ -1322,7 +1330,9 @@ def compute_decision(
                      and (import_total or 0.0) > config.import_reduce_threshold_w)):
         return ControlDecision(reason="actuation_in_progress", safety_state="cooldown", details=details)
 
-    ev_power_w = wallbox.ev_power_w
+    # No measured load means no credit for existing EV consumption.
+    # Keep the actual reading unknown in all status and chart payloads.
+    ev_power_w = _number(wallbox.ev_power_w) or 0.0
     target_ev_w = ev_power_w + (effective_grid_target_w - grid_total)
     target_amps_raw = math.floor(target_ev_w / voltage)
     details["target_ev_w"] = round(target_ev_w, 1)
@@ -1460,7 +1470,8 @@ def compute_decision(
             details["below_min_stable_s"] = runtime.below_min_stable_s
             details["import_stable_s"] = runtime.import_stable_s
             actual_current_at_min = bool(
-                wallbox.instant_current_a > 0.0
+                wallbox.instant_current_a is not None
+                and wallbox.instant_current_a > 0.0
                 and wallbox.instant_current_a <= config.min_amps + 0.75
             )
             details["actual_current_at_min"] = actual_current_at_min
@@ -1700,6 +1711,12 @@ class SmartController:
         self.kitcom_authorization_sender = kitcom_authorization_sender
         self.wallbox_reader = wallbox_reader
         self._lock = threading.RLock()
+        self._config_io_lock = threading.Lock()
+        self._pause_pending = 0
+        self._log_queue: queue.Queue = queue.Queue(maxsize=256)
+        self._log_shutdown = threading.Event()
+        self._log_worker: threading.Thread | None = None
+        self._log_dropped = 0
         self._actuation_lock = threading.RLock()
         self._stop_epoch = 0
         self._actuation_context = threading.local()
@@ -1707,6 +1724,9 @@ class SmartController:
         self._renewable_probe_backoff_until: float = 0.0
         self._current_wire_sequence = 0
         self.config = load_config(self.config_path)
+        self._manual_session = secrets.token_hex(16) if self.config.mode == "manual" else None
+        self._pause_persisted = True if self.config.mode == "safe" else None
+        self._pause_warning: str | None = None
         self.mapping_error = False
         try:
             mapping = read_entity_mapping(os.getenv("EVCHARGE_HA_ENTITIES"))
@@ -1731,6 +1751,7 @@ class SmartController:
         self.ha_payload: dict[str, Any] = {}
         self.manual_override_until: float = 0.0
         self._last_plug_state: bool | None = None
+        self._restore_pending = False
         self._energy_daily_cache: dict[int, tuple[float, dict[str, Any]]] = {}
         self.export_condition_since: float | None = None
         self.import_condition_since: float | None = None
@@ -1751,6 +1772,12 @@ class SmartController:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        if not self.monitor_only:
+            self._arm_restart_gate("startup", delay_s=0.0)
+        self._log_shutdown.clear()
+        if self._log_worker is None or not self._log_worker.is_alive():
+            self._log_worker = threading.Thread(target=self._run_log_writer, name="evcharge-log", daemon=True)
+            self._log_worker.start()
         if self.monitor_only:
             # No automatic commands, including unsolicited stops when a meter is absent.
             self._sensor_thread = threading.Thread(target=self._run_sensor_loop, name="evcharge-sensors", daemon=True)
@@ -1758,7 +1785,6 @@ class SmartController:
             self._sensor_thread.start()
             self._thread.start()
             return
-        self._arm_restart_gate("startup", delay_s=0.0)
         self._sensor_thread = threading.Thread(target=self._run_sensor_loop, name="evcharge-sensors", daemon=True)
         self._safety_thread = threading.Thread(target=self._run_safety_loop, name="evcharge-safety", daemon=True)
         self._sensor_thread.start()
@@ -1772,6 +1798,9 @@ class SmartController:
             if worker:
                 worker.join(timeout=5)
         self.provider_chain.stop()
+        self._log_shutdown.set()
+        if self._log_worker:
+            self._log_worker.join(timeout=1)
 
     def _safety_config(self) -> ControlConfig:
         config = self.config.normalized()
@@ -1892,7 +1921,7 @@ class SmartController:
         # Preserve the triggering sample before stop I/O: the independent
         # sensor worker may recover while the authorization command is pending.
         trigger_at = _now()
-        self._append_control_log({
+        event = {
             "event": "safety_trigger", "ts": trigger_at, "source": "SAFETY", "reason": reason,
             "trigger_sensor": {
                 "source": sensor.source, "ok": sensor.ok, "error": sensor.error,
@@ -1902,11 +1931,14 @@ class SmartController:
                 "grid_total_w": sensor.grid_total_w, "l1_current_a": sensor.l1_current_a,
                 "l1_power_w": sensor.l1_power_w, "l1_voltage_v": sensor.l1_voltage_v,
             },
-        })
+        }
         # Never poll wallbox/RS485 before this stop. CAUNOK can preempt the
         # synchronous start/status reads and invalidates pending authorization.
-        result = self.stop_charging("SAFETY", reason)
-        self._supervisor_stop_ok = bool(result.get("ok"))
+        try:
+            result = self.stop_charging("SAFETY", reason)
+            self._supervisor_stop_ok = bool(result.get("ok"))
+        finally:
+            self._append_control_log(event)
 
     def _run_safety_loop(self) -> None:
         while not self._stop.is_set():
@@ -1921,30 +1953,58 @@ class SmartController:
             return {"ok": True, "config_path": str(self.config_path), "config": asdict(self.config)}
 
     def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            data = asdict(self.config)
-            data.update({key: value for key, value in payload.items() if key in data})
-            self.config = config_from_mapping(data)
-            self._stop_epoch += 1
-            if self._restart_gate is not None:
-                self._restart_gate = replace(self._restart_gate, stable_since=None, stable_sample_ts=None)
-            save_config(self.config_path, self.config)
-            return self.get_config()
+        # Serialize file replacements, but never hold the safety lock over
+        # mkdir/fsync/rename. A concurrent STOP must reach the serial sender.
+        with self._config_io_lock:
+            with self._lock:
+                data = asdict(self.config)
+                data.update({key: value for key, value in payload.items() if key in data and key != "mode"})
+                candidate = config_from_mapping(data)
+                epoch = self._stop_epoch
+            save_config(self.config_path, candidate)
+            with self._lock:
+                if self._stop_epoch == epoch:
+                    self.config = candidate
+                    self._stop_epoch += 1
+                    if self.config.mode == "safe":
+                        self._pause_persisted, self._pause_warning = True, None
+                    if self._restart_gate is not None:
+                        self._restart_gate = replace(self._restart_gate, stable_since=None, stable_sample_ts=None)
+                    return self.get_config()
+                restore = replace(self.config)
+            save_config(self.config_path, restore)
+            raise ValueError("settings interrupted by stop, check status before retrying")
 
-    def set_mode(self, mode: str, source: str = "MANUAL") -> dict[str, Any]:
+    def set_mode(self, mode: str, source: str = "MANUAL", *, expected_epoch: int | None = None) -> dict[str, Any]:
         if mode not in CONTROL_MODES:
             raise ValueError(f"mode must be one of: {', '.join(sorted(CONTROL_MODES))}")
+        # Don't queue a new mode behind a STOP that is waiting for storage.
         with self._lock:
-            if self.config.mode != mode:
-                self._stop_epoch += 1
-            self.config.mode = mode
-            if mode == "manual":
-                self.manual_override_until = _now() + self.config.manual_override_s
-            else:
-                self.manual_override_until = 0.0
-            save_config(self.config_path, self.config)
-            self._append_control_log({"event": "mode", "mode": mode, "source": _clean_source(source)})
-            return self.status()
+            if self._pause_pending:
+                raise ValueError("stop in progress")
+            epoch = self._stop_epoch if expected_epoch is None else expected_epoch
+        with self._config_io_lock:
+            with self._lock:
+                if epoch != self._stop_epoch or self._pause_pending:
+                    raise ValueError("mode change interrupted by stop")
+                candidate = replace(self.config, mode=mode)
+            save_config(self.config_path, candidate)
+            with self._lock:
+                if self._stop_epoch == epoch:
+                    self.config = candidate
+                    self._stop_epoch += 1
+                    self._manual_session = secrets.token_hex(16) if mode == "manual" else None
+                    self._restore_pending = False
+                    self._pause_persisted = True if mode == "safe" else None
+                    self._pause_warning = None
+                    self.manual_override_until = _now() + self.config.manual_override_s if mode == "manual" else 0.0
+                    self._append_control_log({"event": "mode", "mode": mode, "source": _clean_source(source)})
+                    return self.status()
+                restore = replace(self.config)
+            # STOP took priority while the mode was being saved. Never
+            # publish the cancelled mode, even after a later reboot.
+            save_config(self.config_path, restore)
+            raise ValueError("mode change interrupted by stop")
 
     def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -1954,6 +2014,8 @@ class SmartController:
 
     def manual_override(self, seconds: float | None = None, source: str = "WEB_UI", reason: str = "manual_override") -> dict[str, Any]:
         with self._lock:
+            if self.config.mode == "safe":
+                raise ValueError("paused, select manual mode explicitly")
             self.manual_override_until = _now() + float(seconds or self.config.manual_override_s)
             self._append_control_log({"event": "manual_override", "source": _clean_source(source), "reason": reason})
             return self.status()
@@ -1973,15 +2035,22 @@ class SmartController:
             previous = self._last_plug_state
             self._last_plug_state = plug
             mode = self.config.mode
-            if not self.config.auto_restore_mode_on_unplug or previous is not True or plug is not False:
+            if mode != "manual" or plug:
+                self._restore_pending = False
                 return False
-            if mode != "manual":
+            if previous is True:
+                # Invalidate first, even if saving the new mode later fails.
+                self._stop_epoch += 1
+                self._manual_session = None
+                self._restore_pending = self.config.auto_restore_mode_on_unplug
+            if not self._restore_pending:
                 return False
-            self.set_mode("raspi_auto", source="AUTO_RESTORE")
-            self._append_control_log(
-                {"event": "auto_restore_on_unplug", "from_mode": mode, "reason": "ev_unplugged"}
-            )
-            return True
+            epoch = self._stop_epoch
+        self.set_mode("raspi_auto", source="AUTO_RESTORE", expected_epoch=epoch)
+        self._append_control_log(
+            {"event": "auto_restore_on_unplug", "from_mode": mode, "reason": "ev_unplugged"}
+        )
+        return True
 
     def note_manual_command(self, source: str, reason: str = "manual_command") -> None:
         source = _clean_source(source)
@@ -2010,21 +2079,33 @@ class SmartController:
             }
         )
 
-    def apply_target_current(self, amps: int, source: str, reason: str) -> dict[str, Any]:
-        source = _clean_source(source, default="HA")
+    def manual_epoch(self, session: Any) -> int | None:
+        # Bind the two separate mode/target requests to the same selection.
+        # Mode alone cannot distinguish a delayed request after a new selection.
         with self._lock:
-            config = self.config.normalized()
-            if source == "HA" and config.mode != "ha_primary":
-                return {"ok": False, "error": "HA target accepted only in ha_primary mode", "mode": config.mode}
-            if source in {"WEB_UI", "MANUAL"}:
-                self.manual_override_until = _now() + config.manual_override_s
-        return self.apply_current(int(amps), reason=reason, source=source)
+            if (self.monitor_only or self.config.mode != "manual" or self._pause_pending
+                    or not self._manual_session or session != self._manual_session):
+                return None
+            return self._stop_epoch
 
-    def apply_target_power(self, watts: float, source: str, reason: str) -> dict[str, Any]:
+    def apply_target_current(self, amps: int, source: str, reason: str, *, manual_session: Any = None) -> dict[str, Any]:
+        source = source.strip().upper()
+        with self._lock:
+            if source == "HA" and self.config.mode == "ha_primary":
+                epoch = self._stop_epoch
+            elif source in {"WEB_UI", "MANUAL"}:
+                epoch = self.manual_epoch(manual_session)
+                if epoch is None:
+                    return {"ok": False, "error": "select manual mode again before applying current"}
+            else:
+                return {"ok": False, "error": "target source does not own the active mode", "mode": self.config.mode}
+        return self.apply_current(int(amps), reason=reason, source=source, expected_epoch=epoch)
+
+    def apply_target_power(self, watts: float, source: str, reason: str, *, manual_session: Any = None) -> dict[str, Any]:
         sensor = self.last_sensor
         voltage = sensor.l1_voltage_v or self.config.voltage_default
         amps = math.floor(float(watts) / voltage)
-        return self.apply_target_current(amps, source=source, reason=reason)
+        return self.apply_target_current(amps, source=source, reason=reason, manual_session=manual_session)
 
     def validate_current_admission(
         self, amps: int, *, start_when_idle: bool = False, wallbox: WallboxSnapshot | None = None,
@@ -2037,7 +2118,7 @@ class SmartController:
         config = self._safety_config()
         sensor = self.last_sensor
         expected_epoch = getattr(self._actuation_context, "epoch", self._stop_epoch)
-        if expected_epoch != self._stop_epoch:
+        if expected_epoch != self._stop_epoch or config.mode == "safe" or self._pause_pending:
             return {"ok": False, "error": "current/start cancelled by stop", "safety_state": "stop_requested"}
         wallbox = wallbox if wallbox is not None else getattr(self._actuation_context, "wallbox", None) or self.last_wallbox
         raw = wallbox.raw if isinstance(wallbox.raw, dict) else {}
@@ -2132,7 +2213,7 @@ class SmartController:
         source = _clean_source(source)
         epoch = self._stop_epoch if expected_epoch is None else expected_epoch
         with self._lock:
-            if epoch != self._stop_epoch or self.monitor_only:
+            if epoch != self._stop_epoch or self.monitor_only or self.config.mode == "safe" or self._pause_pending:
                 return {"ok": False, "error": "current/start cancelled by stop or configuration change"}
             config = self.config.normalized()
             target_amps = int(target_amps)
@@ -2151,6 +2232,8 @@ class SmartController:
                 return {"ok": False, "backend": "kitcom_usb", "error": "EV not connected", "target_amps": target_amps}
             command = config.kitcom_current_command
             start_after_set_current = start_when_idle and not wallbox.charging and wallbox.status not in {
+                "KitComState:C",
+                "KitComState:E",
                 "ChargeCompleted",
                 "NotConnected",
                 "ResettableError",
@@ -2202,8 +2285,11 @@ class SmartController:
                 result.setdefault("not_started_reason", "current_or_authorization_denied")
 
         with self._lock:
-            self.last_command = result
-            self.last_command_ts = _now()
+            if epoch == self._stop_epoch:
+                self.last_command = result
+                self.last_command_ts = _now()
+            elif result.get("ok"):
+                result.update(ok=False, error="command superseded by stop or configuration change")
             self._append_control_log({"event": "apply_current_via_kitcom", **result})
         return result
 
@@ -2256,7 +2342,7 @@ class SmartController:
             "response": response,
         }
         steps.append(item)
-        if status >= 400 or response.get("ok") is False:
+        if status >= 400 or response.get("ok") is not True:
             raise RuntimeError(response.get("last_error") or response.get("error") or f"{label} failed")
 
 
@@ -2273,7 +2359,12 @@ class SmartController:
         with self._lock:
             if pause:
                 self.config.mode = "safe"
+                self._restore_pending = False
                 self.manual_override_until = 0.0
+                self._pause_pending += 1
+                self._pause_persisted = False
+                self._pause_warning = "Pause is only in memory until storage confirms the change."
+            self._manual_session = None
             # Invalidate pending CC/CAUOK before waiting for serial access.
             # CAUNOK bypasses the actuation lock and preempts diagnostic reads.
             self._stop_epoch += 1
@@ -2284,17 +2375,31 @@ class SmartController:
             if not self.kitcom_authorization_sender:
                 raise RuntimeError("KitCom authorization sender is not configured")
             self._write_kitcom_authorization(False, "charge_authorization_off", source, reason, steps)
-            result = {"ok": True, "backend": "kitcom_usb", "stopped_via": "kitcom_cauok", "steps": steps, "reason": reason}
-        except RuntimeError as exc:
+            result = {"ok": True, "backend": "kitcom_usb", "stopped_via": "kitcom_caunok", "steps": steps, "reason": reason}
+        except Exception as exc:
             result = {"ok": False, "backend": "kitcom_usb", "error": str(exc), "steps": steps, "reason": reason}
+        if pause:
+            # STOP is already on the wire (or failed). A stalled config
+            # volume must not block supervision, retries or status requests.
+            with self._config_io_lock:
+                with self._lock:
+                    paused = replace(self.config)
+                try:
+                    save_config(self.config_path, paused)
+                    warning = None
+                except OSError:
+                    warning = "Pause is only in memory. Check storage before restarting."
+                with self._lock:
+                    self._pause_pending -= 1
+                    self._pause_persisted = warning is None
+                    self._pause_warning = warning
+                if warning:
+                    result["warning"] = warning
         with self._lock:
+            result["pause_persisted"] = self._pause_persisted if pause else None
+            result["pause_warning"] = self._pause_warning if pause else None
             self.last_command = result
             self.last_command_ts = _now()
-            if pause and self.config.mode == "safe":
-                try:
-                    save_config(self.config_path, self.config)
-                except OSError:
-                    result["warning"] = "Pause is only in memory. Check storage before restarting."
             self._append_control_log({"event": "stop", "source": source, **result})
         return result
 
@@ -2322,6 +2427,10 @@ class SmartController:
             return {
                 "ok": True,
                 "mode": config.mode,
+                "manual_session": self._manual_session if not self.monitor_only and config.mode == "manual" else None,
+                "pause_persisted": self._pause_persisted if not self.monitor_only else None,
+                "pause_warning": self._pause_warning if not self.monitor_only else None,
+                "log_dropped": self._log_dropped,
                 "effective_mode": runtime.effective_mode,
                 "owner": self._owner_locked(runtime),
                 "ha_heartbeat_age_s": runtime.ha_heartbeat_age_s,
@@ -2555,10 +2664,11 @@ class SmartController:
             if values["battery_discharge_w"] is None and battery_power_w > 0:
                 values["battery_discharge_w"] = battery_power_w
         if values["wallbox_power_w"] is None:
-            instant_a = _number(wallbox.get("instant_current_a")) or 0.0
-            values["wallbox_power_w"] = instant_a * voltage
-        if values["ev_consumable_w"] is None:
-            wallbox_w = values["wallbox_power_w"] or 0.0
+            instant_a = _number(wallbox.get("instant_current_a"))
+            if instant_a is not None:
+                values["wallbox_power_w"] = instant_a * voltage
+        if values["ev_consumable_w"] is None and values["wallbox_power_w"] is not None:
+            wallbox_w = values["wallbox_power_w"]
             export_w = _number(sensors.get("export_total_w")) or 0.0
             import_w = _number(sensors.get("import_total_w")) or 0.0
             values["ev_consumable_w"] = max(0.0, wallbox_w + export_w - import_w)
@@ -2636,6 +2746,8 @@ class SmartController:
                 return 200, self.update_config(payload)
             if path == "/api/control/mode":
                 mode = str(payload.get("mode") or "")
+                if mode == "safe":
+                    return self.handle_post("/api/control/stop", payload)
                 return 200, self.set_mode(mode, source=str(payload.get("source") or "MANUAL"))
             if path == "/api/control/heartbeat":
                 return 200, self.heartbeat(payload)
@@ -2647,6 +2759,7 @@ class SmartController:
                     int(amps),
                     source=str(payload.get("source") or "HA"),
                     reason=str(payload.get("reason") or "ha_target_current"),
+                    manual_session=payload.get("manual_session"),
                 )
                 return (200 if result.get("ok") else 409), result
             if path == "/api/control/stop":
@@ -2664,6 +2777,7 @@ class SmartController:
                     float(watts),
                     source=str(payload.get("source") or "HA"),
                     reason=str(payload.get("reason") or "ha_target_power"),
+                    manual_session=payload.get("manual_session"),
                 )
                 return (200 if result.get("ok") else 409), result
             if path == "/api/control/autopilot/enable":
@@ -2677,6 +2791,8 @@ class SmartController:
                     source=str(payload.get("source") or "WEB_UI"),
                     reason=str(payload.get("reason") or "manual_override"),
                 )
+        except OSError:
+            return 503, {"ok": False, "error": "could not save settings, check storage"}
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         return 404, {"ok": False, "error": "not found"}
@@ -2763,7 +2879,7 @@ class SmartController:
         boost_active, grid_target_w = effective_grid_policy(config, sensor, config.mode, now)
         import_stop_w = config.contract_hard_w if boost_active else config.import_stop_threshold_w
         import_bad = bool(sensor.import_total_w is not None and sensor.import_total_w >= import_stop_w)
-        target_ev_w = None if grid is None else wallbox.ev_power_w + (grid_target_w - grid)
+        target_ev_w = None if grid is None else (_number(wallbox.ev_power_w) or 0.0) + (grid_target_w - grid)
         below_min = bool(wallbox.charging and target_ev_w is not None and target_ev_w < config.min_amps * voltage)
         with self._lock:
             self.export_condition_since = self.export_condition_since if export_ok else None
@@ -2838,16 +2954,33 @@ class SmartController:
         return context
 
     def _append_control_log(self, item: dict[str, Any]) -> None:
-        config = self.config.normalized()
-        path = Path(config.command_log_file)
+        # A stalled device must never hold the controller lock or delay STOP.
+        # Keep a bounded backlog and expose dropped records in status.
         with self._lock:
-            item = dict(item)
-            item.setdefault("audit", self._audit_context_locked())
-        record = {"ts": _now(), **item}
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, separators=(",", ":"), sort_keys=True))
-                handle.write("\n")
-        except OSError:
-            pass
+            record = {"ts": _now(), **item}
+            record.setdefault("audit", self._audit_context_locked())
+            try:
+                self._log_queue.put_nowait((self.config.command_log_file, record))
+            except queue.Full:
+                self._log_dropped += 1
+
+    def _run_log_writer(self) -> None:
+        while not self._log_shutdown.is_set() or not self._log_queue.empty():
+            try:
+                filename, record = self._log_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                self._write_log_record(Path(filename), record)
+            except (OSError, ValueError, TypeError):
+                with self._lock:
+                    self._log_dropped += 1
+            finally:
+                self._log_queue.task_done()
+
+    @staticmethod
+    def _write_log_record(path: Path, record: dict[str, Any]) -> None:
+        line = json.dumps(record, separators=(",", ":"), sort_keys=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")

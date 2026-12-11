@@ -4,7 +4,7 @@ Release only from the public repository. Keep the development tree and any local
 
 ## Prepare a version
 
-1. Choose an unused version such as `v0.1.0-beta.3`. Valid tags have the form `vX.Y.Z` or `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N`, `vX.Y.Z-rc.N`. Each number is a decimal integer without leading zeros.
+1. Choose an unused version. Valid tags have the form `vX.Y.Z` or `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N`, `vX.Y.Z-rc.N`. Each number is a decimal integer without leading zeros.
 2. Add exactly one `## vX.Y.Z-beta.N · YYYY-MM-DD` heading with a nonempty entry to [CHANGELOG.md](../CHANGELOG.md). Its body becomes the release notes. Use absolute links there. Include the changes, any compatibility implications and relevant checks.
 3. Review the diff, Git author metadata, dependency choices, [source allowlist](PACKAGE_ALLOWLIST.md) and rendered images. Inspect paths, network details, identifiers and image provenance separately from the automated credential scan. Run the [validation suite](VALIDATION.md).
 4. Push the reviewed commit to `main`. Check the **Public beta** workflow for that exact commit. No release is published on a branch push or pull request.
@@ -14,7 +14,7 @@ Release only from the public repository. Keep the development tree and any local
 Run these commands from the clean public checkout after the checks on `main` have passed. Substitute the version you prepared and use a public-safe Git identity for the annotated tag.
 
 ```bash
-tag=v0.1.0-beta.3
+read -r -p "New version tag: " tag
 git fetch --no-tags origin main &&
   test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" &&
   test -z "$(git status --porcelain --untracked-files=no)" &&

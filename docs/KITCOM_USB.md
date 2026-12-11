@@ -27,10 +27,27 @@ Use the compact cached response for routine polling. Avoid simultaneous direct s
 | `/api/control/stop` | `{}` | Request withdrawal of authorization. Also pause subsequent automatic restarts when commissioned |
 | `/api/control/mode` | `mode` | One of `off`, `raspi_auto`, `manual`, `safe` or `ha_primary` |
 | `/api/control/config` | One or more SOC thresholds | Rejects site settings, credentials and path changes |
-| `/api/control/target-current` | `amps`, `source`, optional `reason` | Guarded current request including start if idle |
-| `/api/kitcom/current/set` | `command` must be `CC`, `amps` | Preview by default. The dashboard supplies explicit confirmation for a live adjustment without a start |
+| `/api/control/target-current` | `amps`, `source`, `manual_session` for manual control, optional `reason` | Guarded current request including start if idle |
+| `/api/control/target-power` | `watts`, `source`, `manual_session` for manual control, optional `reason` | Converts power to a current target and applies the same checks |
+| `/api/kitcom/current/set` | `command` must be `CC`, `amps`, `manual_session` for a live adjustment | Preview by default. The dashboard supplies explicit confirmation for a live adjustment without a start |
 | `/api/control/heartbeat` | Controller metadata | For an external HA Primary controller only |
 
 Target current is an integer in the commissioned range. The public package uses source `MANUAL` after switching to manual mode. External HA Primary targets must use `HA`. The smart controller retains sensor freshness, headroom and physical-state checks at the serial boundary. There is no API opt-in for control permission.
 
 A rejected configuration or invalid input returns a client error. A rejected guarded action can return HTTP 409. On timeout, check the last command, stored settings and actual wallbox state before issuing another command. Never loop on a failed start.
+
+## Manual control and stop
+
+1. Select manual mode with an authenticated POST to `/api/control/mode` using `{"mode":"manual"}`. Read the opaque `manual_session` value from the successful response.
+2. Include that value unchanged as `manual_session` in current or power target requests from `MANUAL` or `WEB_UI`. A live `/api/kitcom/current/set` request also requires it. A dry run does not. Keep using the normal HTTP credentials on every request.
+3. Discard the value after Stop or a mode change. Select manual mode again only when the operator intends to resume manual control. HA Primary continues to use source `HA` and requires mode `ha_primary`.
+
+**Stop requires normal authentication only.** Send `{}` to `/api/control/stop` even if you have no manual session. The stop response and both full and compact control status include `pause_persisted` (boolean or null) and `pause_warning` (text or null). A storage failure can leave the pause in memory only. If persistence fails, read the warning and check the stored mode before restarting the gateway. A null value gives no confirmation of persistence.
+
+## Interpreting KitCom replies
+
+The gateway requires an explicit `CAU:1` for authorization and `CAU:0` for withdrawal. A command echo, unrelated telemetry, a refusal or contradictory values cannot confirm either operation. A current write requires the requested current field and exact amp value. The driver accepts both `CC:8` and `CC:08` for 8 A.
+
+While the station is active, the driver checks the current limit again with a separate query. In standby state B a prepared limit can still read as the previous value until authorization. If the authorization reply also reports a current limit, it must agree with the prepared value.
+
+Authorization can leave the vehicle waiting. Verify actual current independently after a start, adjustment or stop. A missing confirmation leaves the outcome uncertain, even if the request reached the station.

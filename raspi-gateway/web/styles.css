@@ -321,6 +321,15 @@ h3 {
   text-shadow: 0 0 15px rgba(141, 255, 114, 0.2);
 }
 
+.pause-warning {
+  margin-bottom: 14px;
+  padding: 14px 18px;
+  color: #ffe4b9;
+  background: #352511;
+  border-color: var(--amber);
+  line-height: 1.5;
+}
+
 .hero-banner {
   display: flex;
   align-items: center;

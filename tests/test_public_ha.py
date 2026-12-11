@@ -106,9 +106,46 @@ class PublicHomeAssistantTests(unittest.TestCase):
     def test_session_requires_actual_current(self):
         session = self.package["template"][0]["sensor"][0]["state"]
         self.assertIn("instant_current_a", session)
+        self.assertIn("ev_power_w", session)
+        self.assertIn("wallbox_operational", session)
+        self.assertIn("Assorbimento non verificato", session)
+        self.assertNotIn("float(0)", session)
+        self.assertIn("sensor.evcharge_power", self.ui)
         self.assertIn("in attesa", session)
         self.assertNotIn("setpoint_a", session)
         self.assertNotIn("ev_charging", session)
+
+    def test_manual_target_uses_only_the_newly_confirmed_session(self):
+        manual = self.package["script"]["evcharge_command"]["sequence"][2]["choose"][0]["sequence"]
+        self.assertEqual(manual[1]["action"], "rest_command.evcharge_mode")
+        self.assertEqual(manual[1]["response_variable"], "mode_reply")
+        guard, target, _ = manual[3]["then"]
+        self.assertIn("manual_session", guard["if"])
+        self.assertIn("script.evcharge_stop", guard["if"])
+        self.assertTrue(guard["then"][0]["error"])
+        self.assertEqual(target["action"], "rest_command.evcharge_target")
+        self.assertEqual(target["data"]["manual_session"], "{{ mode_reply.content['manual_session'] }}")
+        self.assertIn('"manual_session": manual_session', self.package["rest_command"]["evcharge_target"]["payload"])
+        self.assertNotIn("manual_session", self.ui)
+        self.assertNotIn("manual_session", self.package["rest"][0]["sensor"][0]["json_attributes"])
+        self.assertNotIn("manual_session", self.package["rest_command"]["evcharge_stop"]["payload"])
+
+    def test_pause_warning_is_not_lost_on_a_successful_stop(self):
+        attrs = self.package["rest"][0]["sensor"][0]["json_attributes"]
+        self.assertTrue({"pause_persisted", "pause_warning"} <= set(attrs))
+        stop = self.package["script"]["evcharge_stop"]["sequence"]
+        self.assertEqual(stop[1]["response_variable"], "reply")
+        for field in ("warning", "pause_warning", "pause_persisted"):
+            self.assertIn(f"reply.content.get('{field}')", stop[2]["if"])
+        create = stop[2]["then"][0]
+        dismiss = stop[2]["else"][0]
+        self.assertEqual(create["action"], "persistent_notification.create")
+        self.assertIn("pause_persisted') is true", dismiss["if"])
+        self.assertEqual(dismiss["then"][0]["action"], "persistent_notification.dismiss")
+        self.assertEqual(create["data"]["notification_id"], dismiss["then"][0]["data"]["notification_id"])
+        self.assertIn("Pausa non salvata", self.ui)
+        self.assertIn("monitor_only", self.ui)
+        self.assertIn("Stop richiede solo l’arresto", self.ui)
 
     def test_optional_mapping_accepted_by_gateway(self):
         data = re.search(r"```json\n(.*?)```", self.guide, re.S).group(1)

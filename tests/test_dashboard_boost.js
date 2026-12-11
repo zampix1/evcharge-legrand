@@ -51,7 +51,7 @@ async function test(name, fn) {await fn(); passed++; console.log("PASS " + name)
     const d = dashboard(null);
     assert.match(html, /id="accessLabel">Sola lettura/);
     assert.doesNotMatch(html, /storico\.html|\.webp|kitcom(?:Permanent|Modbus|Hphc|Reset)Btn/);
-    for (const tag of html.matchAll(/<(?:button|input)\\b[^>]+>/g)) {
+    for (const tag of html.matchAll(/<(?:button|input)\b[^>]+>/g)) {
       if (!/stopBtn|refreshBtn/.test(tag[0])) assert.match(tag[0], /disabled/);
     }
     for (const access of [null, {...enabled, control_enabled: false}, {...enabled, kitcom_configured: false},
@@ -82,15 +82,80 @@ async function test(name, fn) {await fn(); passed++; console.log("PASS " + name)
     slider.value = "13";
     assert.throws(() => d.context.manualTargetAmps(), /fuori intervallo/);
     slider.value = "11";
+    d.context.syncManualSession({mode: "manual", manual_session: "example-session"});
     await d.context.applyCurrent();
     await d.context.startWallbox();
     assert.deepEqual(d.calls.map(c => c.url), ["/api/kitcom/current/set", "/api/control/target-current"]);
     assert.equal(JSON.parse(d.calls[0].options.body).command, "CC");
     assert(d.calls.every(c => JSON.parse(c.options.body).amps === 11));
+    assert(d.calls.every(c => JSON.parse(c.options.body).manual_session === "example-session"));
     d.context.fetch = async url => {assert.equal(url, "/api/access"); throw new Error("Offline");};
     await d.context.refreshAccess();
     assert.equal(slider.disabled, true);
     assert.equal(d.nodes.get("stopBtn").disabled, false);
+  });
+  await test("Start and Apply require explicit Manuale and cannot rearm after Stop", async () => {
+    const d = dashboard();
+    const manual = {mode: "manual", manual_session: "session-a"};
+    d.nodes.get("currentSlider").value = "10";
+    vm.runInContext("state.wallboxOperational = true", d.context);
+    for (const status of [null, {mode:"safe"}, {mode:"manual"}, {...manual,mode:"raspi_auto"}, {...manual,safety_state:"monitor_only"}]) {
+      d.context.syncManualSession(status);
+      d.context.applyButtonState();
+      assert.equal(d.nodes.get("startBtn").disabled, true);
+      assert.equal(d.nodes.get("applyCurrentBtn").disabled, true);
+      assert.throws(() => d.context.startWallbox(), /Manuale/);
+      assert.throws(() => d.context.applyCurrent(), /Manuale/);
+    }
+    assert.equal(d.calls.length, 0);
+    d.context.fetch = async (url, options) => {
+      d.calls.push({url, options});
+      return {ok:true, json:async () => url === "/api/control/mode" ? {...manual, ok:true} : {ok:true}};
+    };
+    await d.nodes.get("smartManualBtn").emit("click");
+    assert.equal(d.nodes.get("startBtn").disabled, false);
+    await d.nodes.get("startBtn").emit("click");
+    assert.equal(JSON.parse(d.calls[1].options.body).manual_session, "session-a");
+    await d.nodes.get("stopBtn").emit("click");
+    assert.equal(d.nodes.get("applyCurrentBtn").disabled, true);
+    assert.equal(d.nodes.get("startBtn").disabled, true);
+    assert.throws(() => d.context.startWallbox(), /Manuale/);
+    assert.equal(d.calls.length, 3);
+    d.context.syncManualSession({...manual,manual_session:"session-b"});
+    await d.context.applyCurrent();
+    assert.equal(JSON.parse(d.calls[3].options.body).manual_session, "session-b");
+  });
+  await test("Stop warning remains visible during refresh, browser reload and outage until saved", async () => {
+    const memory = new Map();
+    const storage = {getItem:key=>memory.get(key),setItem:(key,v)=>memory.set(key,v),removeItem:key=>memory.delete(key)};
+    const d = dashboard();
+    d.context.localStorage = storage;
+    d.context.fetch = async () => ({ok:true, json:async () => ({ok:true, warning:"Pause is only in memory"})});
+    await d.nodes.get("stopBtn").emit("click");
+    const alert = d.nodes.get("pauseWarning");
+    assert.equal(alert.hidden, false);
+    assert.match(alert.textContent, /Pausa non salvata/);
+    assert.match(d.nodes.get("lastCommand").textContent, /pausa non salvata/);
+    d.context.updateSmartControl({ok:false});
+    assert.equal(alert.hidden, false);
+    const fresh = dashboard();
+    fresh.context.localStorage = storage;
+    fresh.context.showPauseWarning(null);
+    assert.equal(fresh.nodes.get("pauseWarning").hidden, false);
+    fresh.context.showPauseWarning({pause_persisted:null});
+    assert.equal(fresh.nodes.get("pauseWarning").hidden, false);
+    fresh.context.showPauseWarning({pause_persisted:true});
+    assert.equal(fresh.nodes.get("pauseWarning").hidden, true);
+    assert.equal(memory.size, 0);
+    fresh.context.updateSmartControl({ok:true,mode:"safe",pause_persisted:false,pause_warning:"storage error"});
+    assert.equal(fresh.nodes.get("pauseWarning").hidden, false);
+  });
+  await test("Stop in monitor mode makes no persistence claim", async () => {
+    const d = dashboard({...enabled,control_enabled:false});
+    d.context.fetch = async () => ({ok:true, json:async () => ({ok:true,pause_persisted:null})});
+    await d.nodes.get("stopBtn").emit("click");
+    assert.match(d.nodes.get("lastCommand").textContent, /nessuna pausa impostata/);
+    assert.equal(d.nodes.get("pauseWarning").hidden, true);
   });
   await test("Stop remains available while a command awaits confirmation", async () => {
     const d = dashboard();

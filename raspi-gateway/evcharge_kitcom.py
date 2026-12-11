@@ -389,6 +389,31 @@ def parse_response_values(line: str) -> dict[str, str]:
     return values
 
 
+def _matches_ack(lines: list[str], field: str, expected: str, *, required: bool = True) -> bool:
+    """Validate all wire tokens before a last-value-wins snapshot can hide a refusal."""
+    accepted = {expected}
+    if field in KITCOM_CURRENT_WRITE_COMMANDS:
+        # Some firmware replies CC:8 to CC:08. Decimal or signed values are invalid.
+        accepted.update((str(int(expected)), f"{int(expected):02d}"))
+    seen = False
+    for line in lines:
+        for token in line.split():
+            key, sep, value = token.partition(":")
+            if not sep or not value or ":" in value:
+                return False
+            if key.upper() in {"NAK", "NACK", "NOK", "FAIL", "ERR"} or value.upper() in {
+                "NAK", "NACK", "NOK", "FAIL", "ERR", "ERROR"
+            }:
+                return False
+            if key.lower() == "error" and value.lower() not in {"0", "00", "none"}:
+                return False
+            if key == field:
+                if value not in accepted:
+                    return False
+                seen = True
+    return seen or not required
+
+
 def normalize_read_only_query(query: str) -> str:
     clean = query.strip().rstrip("\r\n")
     if not clean.endswith("?"):
@@ -624,9 +649,10 @@ class KitComClient:
         values: dict[str, str] = {}
         for line in lines:
             values.update(parse_response_values(line))
-        # An echo or unrelated telemetry does not confirm de-authorization.
-        # The wallbox acknowledges CAUNOK with CAU:0.
-        acknowledged = values.get("c_a_u") == "0" if normalized == "CAUNOK" else bool(lines)
+        if normalized in {"CAUOK", "CAUNOK"}:
+            acknowledged = _matches_ack(lines, "CAU", "1" if normalized == "CAUOK" else "0")
+        else:
+            acknowledged = bool(lines)
         return {
             "ok": acknowledged,
             "command": normalized,
@@ -665,8 +691,9 @@ class KitComClient:
         values: dict[str, str] = {}
         for line in lines:
             values.update(parse_response_values(line))
+        field, target = normalized.split(":")
         return {
-            "ok": bool(lines),
+            "ok": _matches_ack(lines, field, target),
             "command": normalized,
             "raw": lines,
             "values": values,
@@ -973,9 +1000,18 @@ class KitComStatusService:
             )
             payload["writes"].append(result)
             if not result.get("ok"):
-                payload["warnings"].append(f"command returned no response: {planned_command}")
+                payload["warnings"].append(f"current not acknowledged: expected {planned_command}")
             payload["after"] = client.snapshot_on_open_handle(handle, KITCOM_CURRENT_SNAPSHOT_QUERIES)
             payload["ok"] = bool(result.get("ok"))
+            # While active, a matching CC reply alone could be a serial echo.
+            # Use the dedicated query, never a value merged from unrelated frames.
+            field, target = planned_command.split(":")
+            active = any(payload[phase]["values"].get("state") in {"C", "E"} for phase in ("before", "after"))
+            if payload["ok"] and active:
+                readback = payload["after"]["queries"][field + "?"]["raw"]
+                if not _matches_ack(readback, field, target):
+                    payload["ok"] = False
+                    payload["warnings"].append(f"current readback not confirmed: expected {planned_command}")
             if payload["ok"]:
                 self._last_success_ts = time.time()
                 self._last_error = None
@@ -1105,10 +1141,8 @@ class KitComStatusService:
                 planned_current_command,
                 pre_write=(lambda: admission(int(amps), command, payload["before"])) if admission else None,
             )
-            # A generic response, NAK or another current value is not evidence
-            # that this target was prepared. Keep standby readback separate.
-            ack_current = str((current_result.get("values") or {}).get(_snake_case(command), ""))
-            current_result["ok"] = bool(current_result.get("ok")) and ack_current in {str(int(amps)), f"{int(amps):02d}"}
+            # The write validates the exact target. A standby CC? may still
+            # report the previous value until authorization applies the target.
             payload["writes"].append(current_result)
             if not current_result.get("ok"):
                 payload["warnings"].append(f"current not acknowledged: expected {planned_current_command}")
@@ -1233,11 +1267,17 @@ class KitComStatusService:
 
                 result = client.write_command_on_open_handle(handle, command, pre_write=admit_write)
                 payload["writes"].append(result)
+                if command == "CAUOK" and prepared_start and result["ok"] and not _matches_ack(
+                    result["raw"], "CC", str(prepared_start["amps"]), required=False
+                ):
+                    result["ok"] = False
+                    payload["warnings"].append("start acknowledgement contradicts prepared current")
+                    break
                 if not result.get("ok"):
-                    warning = (
-                        "stop not acknowledged: expected CAU:0 for CAUNOK"
-                        if urgent_stop else f"command returned no response: {command}"
-                    )
+                    warning = {
+                        "CAUNOK": "stop not acknowledged: expected CAU:0 for CAUNOK",
+                        "CAUOK": "start not acknowledged: expected CAU:1 for CAUOK",
+                    }.get(command, f"command returned no response: {command}")
                     payload["warnings"].append(warning)
                     break
             if urgent_stop:

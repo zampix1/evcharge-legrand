@@ -2050,6 +2050,19 @@ class AutoRestoreOnUnplugTests(unittest.TestCase):
             self.assertEqual(controller.config.mode, "raspi_auto")
             self.assertLessEqual(controller.manual_override_until, time.time())
 
+    def test_disconnect_revokes_session_even_if_auto_restore_needs_retry(self):
+        with TemporaryDirectory() as tmp:
+            controller = self._controller(tmp, mode="manual")
+            session = controller.set_mode("manual")["manual_session"]
+            controller._maybe_restore_mode_on_unplug(controller.config, self._native_wallbox(True))
+            disconnected = self._native_wallbox(False)
+            with patch("evcharge_smart.save_config", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    controller._maybe_restore_mode_on_unplug(controller.config, disconnected)
+            self.assertIsNone(controller.manual_epoch(session))
+            self.assertTrue(controller._maybe_restore_mode_on_unplug(controller.config, disconnected))
+            self.assertEqual(controller.config.mode, "raspi_auto")
+
     def test_off_stays_off_when_unplugged(self):
         with TemporaryDirectory() as tmp:
             controller = self._controller(tmp, mode="off")
@@ -2144,6 +2157,78 @@ class AutoRestoreOnUnplugTests(unittest.TestCase):
 
 
 class SupervisorRegressionTests(unittest.TestCase):
+    def test_saturated_or_blocked_log_cannot_delay_stale_stop_or_retry(self):
+        entered, release = threading.Event(), threading.Event()
+        def blocked_write(*args):
+            entered.set()
+            release.wait(5)
+        sender = Mock(side_effect=[(409, {"ok": False}), (200, {"ok": True})])
+        controller = self.make_controller(kitcom_authorization_sender=sender)
+        del controller._append_control_log  # exercise real queue instead of the fixture recorder
+        controller._write_log_record = blocked_write
+        worker = threading.Thread(target=controller._run_log_writer, daemon=True)
+        worker.start()
+        try:
+            controller._append_control_log({"event": "busy"})
+            self.assertTrue(entered.wait(1))
+            for i in range(controller._log_queue.maxsize + 1):
+                controller._append_control_log({"event": "busy", "n": i})
+            self.advance(15.1)
+            controller._supervise_once()
+            self.assertFalse(controller._supervisor_stop_ok)
+            self.advance(2.1)
+            controller._supervise_once()
+            self.assertTrue(controller._supervisor_stop_ok)
+            self.assertEqual([call.args[0] for call in sender.call_args_list], [False, False])
+            self.assertGreater(controller.status()["log_dropped"], 0)
+            self.assertFalse(release.is_set())
+        finally:
+            release.set()
+            controller._log_shutdown.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+
+    def test_safety_stop_precedes_all_audit_callbacks(self):
+        controller = self.make_controller()
+        controller._append_control_log = lambda item: self.calls.append(item["event"])
+        self.advance(16)
+        controller._supervise_once()
+        self.assertEqual(self.calls[0], ("authorization", False))
+        self.assertIn("safety_trigger", self.calls)
+
+    def test_missing_acknowledgement_is_never_an_accepted_stop(self):
+        sender = Mock(side_effect=[(200, {}), (200, {"ok": True})])
+        controller = self.make_controller(kitcom_authorization_sender=sender)
+        self.assertFalse(controller.stop_charging("SAFETY", "test")["ok"])
+        self.assertEqual(controller.stop_charging("SAFETY", "retry")["stopped_via"], "kitcom_caunok")
+
+    def test_authorized_without_measured_draw_does_not_trigger_another_start(self):
+        controller = self.make_controller()
+        for state in ("C", "E"):
+            for measured in (0.0, None):
+                self.box.status = "KitComState:" + state
+                self.box.instant_current_a = measured
+                self.box.ev_power_w = measured
+                result = controller.status()
+                self.assertEqual(result["decision"]["action"], "noop")
+                self.assertEqual(result["wallbox"]["instant_current_a"], measured)
+                self.assertIn(result["target_reason"], ("wallbox_current_unknown", "wallbox_waiting_for_draw"))
+                self.assertFalse(result["decision"]["may_increase"])
+        controller.config.mode = "safe"
+        self.assertEqual(controller.status()["decision"]["action"], "stop")
+        self.advance(16)
+        controller._supervise_once()
+        self.assertEqual(self.calls, [("authorization", False)])
+
+    def test_ha_primary_keeps_ownership_and_stops_revoke_it(self):
+        controller = self.make_controller()
+        controller.set_mode("ha_primary")
+        payload = {"source": "HA", "amps": 12}
+        self.assertEqual(controller.handle_post("/api/control/target-current", payload)[0], 200)
+        controller.handle_post("/api/control/stop", {"source": "WEB_UI"})
+        self.assertEqual(controller.handle_post("/api/control/target-current", payload)[0], 409)
+        self.assertEqual(self.calls[-1], ("authorization", False))
+
     def test_trigger_log_preserves_original_stale_sample_before_stop_refreshes_it(self):
         controller=self.make_controller()
         controller.last_sensor=self.fresh(ts=980,grid_total_w=1234,error='old meter report')
@@ -2463,7 +2548,7 @@ class SupervisorRegressionTests(unittest.TestCase):
         self.assertEqual(controller.last_decision.reason, "hard_limit_stop")
         self.assertEqual(self.calls, [("authorization", False)])
 
-    def test_start_arms_recovery_before_any_transport_work_and_launches_three_lanes(self):
+    def test_start_arms_recovery_before_workers_and_separates_logging(self):
         controller = self.make_controller()
         started = []
 
@@ -2487,7 +2572,7 @@ class SupervisorRegressionTests(unittest.TestCase):
 
         with patch("evcharge_smart.threading.Thread", FakeThread):
             controller.start()
-            self.assertCountEqual(started, ["evcharge-sensors", "evcharge-safety", "evcharge-smart"])
+            self.assertCountEqual(started, ["evcharge-sensors", "evcharge-safety", "evcharge-smart", "evcharge-log"])
             self.assertIsNotNone(controller.validate_current_admission(12, start_when_idle=True))
             controller.stop()
         self.assertEqual(self.calls, [])

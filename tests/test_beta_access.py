@@ -8,6 +8,7 @@ import secrets
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -191,7 +192,9 @@ class GatewayHTTPTests(unittest.TestCase):
         for path in ("control/mode", "control/target-current", "control/config", "kitcom/current/set",
                      "kitcom/reset", "kitcom/modbus/config", "rs485/write-coil"):
             self.assertEqual(self.request("/api/" + path, {})[0], 403)
-        self.assertEqual(self.request("/api/control/stop", {})[0], 200)
+        code, reply = self.request("/api/control/stop", {})
+        self.assertEqual(code, 200)
+        self.assertIsNone(json.loads(reply)["pause_persisted"])
         self.assertFalse(self.stop_sender.call_args.args[0])
         self.assertFalse(self.config.exists())
         self.kitcom.set_current.assert_not_called()
@@ -221,8 +224,125 @@ class GatewayHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("/api/control/stop", {})[0], 200)
         self.assertEqual(yaml.safe_load(self.config.read_text())["mode"], "safe")
         with patch("evcharge_smart.save_config", side_effect=OSError):
-            self.assertEqual(self.request("/api/control/stop", {})[0], 200)
+            code, reply = self.request("/api/control/stop", {})
+            self.assertEqual(code, 200)
+            warning = json.loads(reply)
+            self.assertTrue(warning["ok"])
+            self.assertFalse(warning["pause_persisted"])
+            self.assertIn("only in memory", warning["warning"])
+            for path in ("/api/control/status", "/api/control/status/compact"):
+                status = json.loads(self.request(path)[1])
+                self.assertEqual(status["mode"], "safe")
+                self.assertFalse(status["pause_persisted"])
+                self.assertEqual(status["pause_warning"], warning["warning"])
         self.assertEqual(self.stop_sender.call_count, 2)
+        saved = json.loads(self.request("/api/control/stop", {})[1])
+        self.assertTrue(saved["pause_persisted"])
+        self.assertIsNone(saved["pause_warning"])
+        self.assertEqual(SmartController(self.config).config.mode, "safe")
+
+    def test_delayed_manual_commands_cannot_outlive_stop_or_a_new_selection(self):
+        self.serve(True)
+        self.smart.last_sensor = SensorSnapshot(ok=True, source="esphome", ts=time.time(), grid_total_w=0,
+                                               l1_voltage_v=230, l1_current_a=0, l1_power_w=0)
+        self.smart.wallbox_reader = Mock(return_value=WallboxSnapshot(
+            connected=True, ev_connected=True, status="KitComState:B", setpoint_a=8))
+        current = self.smart.kitcom_current_sender = Mock(return_value=(200, {"ok": True}))
+        mode = {"mode": "manual", "source": "MANUAL"}
+        session = json.loads(self.request("/api/control/mode", mode)[1])["manual_session"]
+        self.assertTrue(session)
+        delayed = {"source": "MANUAL", "manual_session": session, "amps": 8}
+        self.assertEqual(self.request("/api/control/stop", {}, auth=self.basic)[0], 200)
+        for selected in ("safe", "manual"):
+            if selected == "manual":
+                new = json.loads(self.request("/api/control/mode", mode)[1])["manual_session"]
+                self.assertTrue(new)
+                self.assertNotEqual(session, new)
+            for source in ("MANUAL", "WEB_UI", "RASPI_AUTO", "SAFETY", "HA"):
+                code, _ = self.request("/api/control/target-current", dict(delayed, source=source))
+                self.assertEqual(code, 409)
+            self.assertEqual(self.request("/api/control/target-power", dict(delayed, watts=1840))[0], 409)
+            self.assertEqual(self.request("/api/kitcom/current/set", dict(
+                delayed, command="CC", dry_run=False, confirm="KITCOM_CURRENT_WRITE"))[0], 409)
+            self.assertEqual(self.request("/api/control/target-current", {"amps": 8, "source": "WEB_UI"})[0], 409)
+            self.assertEqual(self.smart.config.mode, selected)
+            current.assert_not_called()
+            self.kitcom.set_current.assert_not_called()
+            self.assertEqual([call.args[0] for call in self.stop_sender.call_args_list], [False])
+        self.assertEqual(self.request("/api/control/target-current", dict(delayed, manual_session=new))[0], 200)
+        current.assert_called_once()
+        self.assertEqual([call.args[0] for call in self.stop_sender.call_args_list], [False, True])
+
+    def test_failed_mode_save_never_enables_control_or_clears_pause(self):
+        self.serve(True)
+        self.assertEqual(self.request("/api/control/mode", {"mode": "safe"})[0], 200)
+        with patch("evcharge_smart.save_config", side_effect=OSError):
+            self.assertEqual(self.request("/api/control/mode", {"mode": "raspi_auto"})[0], 503)
+        self.assertEqual(self.smart.config.mode, "safe")
+        self.assertIsNone(self.smart.status()["manual_session"])
+        self.assertFalse(self.stop_sender.call_args.args[0])
+
+    def test_blocked_mode_save_does_not_delay_stop_or_restore_cancelled_mode(self):
+        from evcharge_smart import save_config
+        entered, release, sent = threading.Event(), threading.Event(), threading.Event()
+        self.stop_sender.side_effect = lambda *args: (sent.set() or (200, {"ok": True}))
+        def delayed_save(path, cfg):
+            if cfg.mode == "manual":
+                entered.set()
+                release.wait(timeout=5)
+            save_config(path, cfg)
+        responses = {}
+        def call(op, payload):
+            responses[op] = self.smart.handle_post("/api/control/" + op, payload)
+        with patch("evcharge_smart.save_config", side_effect=delayed_save):
+            first = threading.Thread(target=call, args=("mode", {"mode": "manual"}))
+            second = threading.Thread(target=call, args=("stop", {"source": "WEB_UI"}))
+            first.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                second.start()
+                self.assertTrue(sent.wait(1), "STOP waited behind the filesystem")
+                self.assertEqual(self.smart.status()["mode"], "safe")
+            finally:
+                release.set()
+                first.join(3)
+                if second.ident is not None:
+                    second.join(3)
+        self.assertEqual(responses["stop"][0], 200)
+        self.assertFalse(responses["mode"][1]["ok"])
+        self.assertIsNone(self.smart.status()["manual_session"])
+        self.assertEqual(SmartController(self.config).config.mode, "safe")
+
+    def test_mode_cannot_queue_behind_pause_persistence(self):
+        entered, release = threading.Event(), threading.Event()
+        def delayed_save(*args):
+            entered.set()
+            release.wait(timeout=4)
+        with patch("evcharge_smart.save_config", side_effect=delayed_save):
+            worker = threading.Thread(target=self.smart.handle_post, args=("/api/control/stop", {}))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                code, reply = self.smart.handle_post("/api/control/mode", {"mode": "raspi_auto"})
+                self.assertFalse(reply["ok"])
+                self.assertNotEqual(code, 200)
+                self.assertEqual(self.smart.config.mode, "safe")
+            finally:
+                release.set()
+                worker.join(2)
+
+    def test_safety_stop_during_threshold_save_restores_prior_settings(self):
+        from evcharge_smart import save_config
+        old = self.smart.config.ev_grid_boost_until_soc_pct
+        def interrupted(path, cfg):
+            if cfg.ev_grid_boost_until_soc_pct != old:
+                self.smart.stop_charging("SAFETY", "sensor_stale_stop")
+            save_config(path, cfg)
+        with patch("evcharge_smart.save_config", side_effect=interrupted):
+            with self.assertRaises(ValueError):
+                self.smart.update_config({"ev_grid_boost_until_soc_pct": 77})
+        self.assertEqual(self.smart.config.ev_grid_boost_until_soc_pct, old)
+        self.assertEqual(SmartController(self.config).config.ev_grid_boost_until_soc_pct, old)
 
 
 if __name__ == "__main__":

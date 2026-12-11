@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ def options(argv=None):
     action.add_argument("--list-ports", "--preflight", action="store_true")
     action.add_argument("--upgrade", action="store_true", help="stage code, keep settings")
     action.add_argument("--rollback", action="store_true", help="switch back to the previous code and unit")
+    action.add_argument("--recover", action="store_true", help="recover a pending managed installation")
     parser.add_argument("--kitcom-port")
     parser.add_argument("--rs485-port")
     parser.add_argument("--meter-host")
@@ -55,9 +57,9 @@ def options(argv=None):
     parser.add_argument("--l1-hard-a", type=int)
     parser.add_argument("--contract-hard-w", type=int)
     args = parser.parse_args(argv)
-    if args.upgrade or args.rollback or args.list_ports:
+    if args.upgrade or args.rollback or args.recover or args.list_ports:
         if any(value is not None for key, value in vars(args).items()
-               if key not in {"upgrade", "rollback", "plan", "list_ports"}):
+               if key not in {"upgrade", "rollback", "plan", "list_ports", "recover"}):
             parser.error("device and limit settings are for fresh installs only")
         return args
     if args.kitcom_port is None and not args.plan and sys.stdin.isatty():
@@ -131,10 +133,12 @@ def environment(args):
 
 
 def describe(args):
-    action = "upgrade" if args.upgrade else "rollback" if args.rollback else "install"
+    action = next((name for name in ("recover", "upgrade", "rollback") if getattr(args, name)), "install")
     print(f"{action} | code {CURRENT} | user {ACCOUNT} | unit {UNIT}")
     print(f"Credentials {ENV}\nSettings {CONFIG}")
-    if args.upgrade or args.rollback:
+    if args.recover:
+        print("Complete the pending fresh install or restore the pre-switch release and unit.")
+    elif args.upgrade or args.rollback:
         print("Back up local files and switch code + unit only. Existing credentials and settings stay in place.")
     else:
         print(f"KitCom {args.kitcom_port} | RS485 {args.rs485_port or 'off'} | SDM {args.meter_host or 'unset'}")
@@ -186,11 +190,36 @@ def existing(link):
     return directory
 
 
-def install_unit(directory):
-    with tempfile.NamedTemporaryFile(dir=UNIT.parent, delete=False) as handle:
-        handle.write((directory / SERVICE).read_bytes())
-        Path(handle.name).chmod(0o644)
-    Path(handle.name).replace(UNIT)
+def publish(path, data, *, replace=False, mode=0o600):
+    """Expose complete bytes only. Creation must never overwrite a local file."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+            handle.close()
+            if replace:
+                temp.replace(path)
+            else:
+                path.hardlink_to(temp)
+        finally:
+            handle.close()
+            temp.unlink(missing_ok=True)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def install_unit(directory, *, replace=True):
+    publish(UNIT, (directory / SERVICE).read_bytes(), replace=replace, mode=0o644)
     run("systemctl", "daemon-reload")
 
 
@@ -213,22 +242,81 @@ def check_stopped():
         raise ValueError("stop the gateway outside a charging session before continuing")
 
 
+def check_monitor():
+    if ENV.resolve() != ENV or not ENV.is_file():
+        raise ValueError("missing or linked environment file")
+    active = [line.strip() for line in ENV.read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.lstrip().startswith(("#", ";"))]
+    # Fail closed on ambiguous systemd continuations, multiline quoting or duplicate flags.
+    simple = re.compile(r"""[A-Za-z_][A-Za-z0-9_]*=(?:[^'"\\\s]*|"[^"\\]*"|'[^']*')""")
+    flags = [line for line in active if line.startswith("EVCHARGE_CONTROL_ENABLED=")]
+    if flags != ["EVCHARGE_CONTROL_ENABLED=0"] or not all(simple.fullmatch(line) for line in active):
+        raise ValueError("require single-line settings and exactly one EVCHARGE_CONTROL_ENABLED=0")
+
+
+def begin(record):
+    publish(BASE / ".pending.json", json.dumps(record).encode())
+    print("If interrupted, keep the service stopped and run the same installer with --recover.")
+
+
+def finish():
+    (BASE / ".pending.json").unlink()
+    sync_directory(BASE)
+
+
+def recorded(name):
+    if not re.fullmatch(r"build-[A-Za-z0-9_-]+", name):
+        raise ValueError("invalid recorded release")
+    directory = RELEASES / name
+    if (directory.resolve() != directory or not (directory / SERVICE).is_file()
+            or not (directory / ".venv/bin/python").is_file()):
+        raise ValueError("missing or changed staged release")
+    return directory
+
+
+def restore_switch(record):
+    original = recorded(record["original"])
+    replacement = recorded(record["replacement"])
+    previous = recorded(record["previous"]) if record["previous"] else None
+    if existing(CURRENT) not in (original, replacement) or UNIT.resolve() != UNIT or (
+            UNIT.read_bytes() not in ((original / SERVICE).read_bytes(), (replacement / SERVICE).read_bytes())):
+        raise ValueError("unexpected local changes to the managed unit or current link")
+    if PREVIOUS.exists() or PREVIOUS.is_symlink():
+        if existing(PREVIOUS) not in (previous, original):
+            raise ValueError("unexpected local changes to previous link")
+    link_release(CURRENT, original)
+    if previous:
+        link_release(PREVIOUS, previous)
+    else:
+        PREVIOUS.unlink(missing_ok=True)
+    install_unit(original)
+    finish()
+
+
 def upgrade(rollback):
     original = existing(CURRENT)
-    if UNIT.read_bytes() != (original / SERVICE).read_bytes():
+    previous = existing(PREVIOUS) if PREVIOUS.exists() or PREVIOUS.is_symlink() else None
+    if UNIT.resolve() != UNIT or UNIT.read_bytes() != (original / SERVICE).read_bytes():
         raise ValueError("local unit differs from managed version. Review it before upgrading")
     check_stopped()
-    replacement = existing(PREVIOUS) if rollback else stage()
+    check_monitor()
+    if rollback and not previous:
+        raise ValueError("no previous release")
+    replacement = previous if rollback else stage()
     check_stopped()
+    check_monitor()
     backup()
-    link_release(PREVIOUS, original)
-    link_release(CURRENT, replacement)
+    record = dict(action="switch", original=original.name, replacement=replacement.name,
+                  previous=previous.name if previous else None)
+    begin(record)
     try:
+        link_release(CURRENT, replacement)
         install_unit(replacement)
-    except Exception:
-        link_release(CURRENT, original)
-        install_unit(original)
+        link_release(PREVIOUS, original)
+    except (Exception, KeyboardInterrupt):
+        restore_switch(record)
         raise
+    finish()
 
 
 def check_devices_and_account(args):
@@ -251,25 +339,80 @@ def check_devices_and_account(args):
         raise ValueError("a service with this name exists. Refusing to replace it")
 
 
+def ensure_account(marker):
+    import grp
+    import pwd
+    try:
+        account = pwd.getpwnam(ACCOUNT)
+    except KeyError:
+        if any(group.gr_name == ACCOUNT for group in grp.getgrall()):
+            raise ValueError("reserved group already exists")
+        run("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", STATE,
+            "--comment", marker, "--shell", "/usr/sbin/nologin", ACCOUNT)
+        account = pwd.getpwnam(ACCOUNT)
+    if (account.pw_gecos != marker or account.pw_dir != str(STATE)
+            or account.pw_shell != "/usr/sbin/nologin" or not account.pw_uid
+            or not account.pw_gid or account.pw_gid != grp.getgrnam(ACCOUNT).gr_gid):
+        raise ValueError("refusing to adopt a different service account")
+
+
+def complete_fresh(record):
+    release = recorded(record["release"])
+    if PREVIOUS.exists() or PREVIOUS.is_symlink():
+        raise ValueError("unexpected previous release")
+    if (CURRENT.exists() or CURRENT.is_symlink()) and existing(CURRENT) != release:
+        raise ValueError("unexpected current release")
+    expected = ((ENV, record["env"].encode()), (CONFIG, record["yaml"].encode()),
+                (UNIT, (release / SERVICE).read_bytes()))
+    for path, data in expected:
+        if path.is_symlink() or path.resolve() != path or (path.exists() and (
+                not path.is_file() or path.stat().st_nlink != 1 or path.read_bytes() != data)):
+            raise ValueError(f"refusing to take over changed path {path}")
+    ensure_account(record["account"])
+    for directory in (ENV.parent, STATE, CONFIG.parent):
+        directory.mkdir(mode=0o700, exist_ok=True)
+    for path, data in expected[:2]:
+        if not path.exists():
+            publish(path, data)
+    check_monitor()
+    for item in (CONFIG, CONFIG.parent, STATE):
+        shutil.chown(item, ACCOUNT, ACCOUNT)
+    if not CURRENT.exists():
+        link_release(CURRENT, release)
+    if not UNIT.exists():
+        install_unit(release, replace=False)
+    else:
+        run("systemctl", "daemon-reload")
+    finish()
+
+
 def fresh(args):
     for path in (CURRENT, PREVIOUS, UNIT, STATE, ENV.parent):
         if path.exists() or path.is_symlink():
             raise ValueError(f"refusing to overwrite {path}. Use --upgrade only for managed installs")
     check_devices_and_account(args)
-    yaml_data = settings(args)
-    env_data = environment(args)
-    release = stage()
-    run("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", STATE,
-        "--shell", "/usr/sbin/nologin", ACCOUNT)
-    ENV.parent.mkdir(mode=0o700)
-    write_new(ENV, env_data.encode())
-    STATE.mkdir(mode=0o700)
-    CONFIG.parent.mkdir(mode=0o700)
-    write_new(CONFIG, yaml_data.encode())
-    for item in (CONFIG, CONFIG.parent, STATE):
-        shutil.chown(item, ACCOUNT, ACCOUNT)
-    link_release(CURRENT, release)
-    install_unit(release)
+    record = dict(action="fresh", yaml=settings(args), env=environment(args),
+                  account="evcharge-" + secrets.token_hex(16), release=stage().name)
+    begin(record)
+    complete_fresh(record)
+
+
+def recover():
+    pending = BASE / ".pending.json"
+    if (pending.is_symlink() or not pending.is_file() or pending.stat().st_uid != os.geteuid()
+            or pending.stat().st_mode & 0o077):
+        raise ValueError("no private managed recovery record")
+    record = json.loads(pending.read_text(encoding="utf-8"))
+    if record["action"] == "fresh":
+        if UNIT.exists():
+            check_stopped()
+        complete_fresh(record)
+    elif record["action"] == "switch":
+        check_stopped()
+        check_monitor()
+        restore_switch(record)
+    else:
+        raise ValueError("unknown pending operation")
 
 
 def main(argv=None):
@@ -293,7 +436,11 @@ def main(argv=None):
             raise ValueError(f"untrusted installation directory {path}")
     with (BASE / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.upgrade or args.rollback:
+        if args.recover:
+            recover()
+        elif (BASE / ".pending.json").exists():
+            raise ValueError("pending installation, run --recover first")
+        elif args.upgrade or args.rollback:
             upgrade(args.rollback)
         else:
             fresh(args)

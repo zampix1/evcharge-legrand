@@ -14,6 +14,11 @@ Start with the vehicle disconnected on a test installation. Inspect the local se
 | Vehicle connected but waiting | Check actual current, wallbox state, charge schedule and the vehicle limit. Inspect safety reason, recovery time and available headroom |
 | Charging stopped | Compare meter sample ages, L1 current and power, net grid power and controller decision. A sample preceding an outage cannot establish the exact peak |
 | Charge was stopped manually | STOP also pauses automatic operation when commissioned. Verify actual current has fallen. Resume only after resolving the cause |
+| Manual action rejected with HTTP 409 | Check for a newer Stop or a mode change. Discard old requests. Select Manuale again only for an intentional new operation |
+| Pause could not be saved | Verify actual current independently. Check local storage before restarting. The previous mode may return on reboot. Request Stop again after resolving storage and confirm `pause_persisted` is true in commissioned mode |
+| Current unavailable | A missing reading cannot establish zero draw. Inspect local measurement availability and check the physical state |
+| Missing audit events | Inspect `log_dropped` in status. Log delivery is best effort so a full queue or slow disk cannot hold up the watchdog |
+| Interrupted installation | Keep the service stopped and follow the [recovery procedure](INSTALL.md#6-recover-an-interrupted-installation) with the same verified release |
 | Red fault indication or stuck cable | Stop attempts to charge. Follow the station and vehicle instructions or obtain qualified service. No reset or unlocking automation is included |
 
 In commissioned operation loss of the meter can trigger a stop request. In monitor mode the software does not intervene automatically. If the gateway is unreachable or the command fails, use the physical controls and verify the outcome separately. Save diagnostic evidence privately. See [security notes](../SECURITY.md) before sharing.

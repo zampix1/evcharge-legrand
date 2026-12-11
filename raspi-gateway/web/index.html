@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Controllo ricarica · KitCom</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="/static/styles.css?v=public-1" />
+    <link rel="stylesheet" href="/static/styles.css?v=public-2" />
   </head>
   <body class="is-offline">
     <main class="shell">
@@ -89,6 +89,8 @@
         </div>
       </section>
 
+      <div class="panel pause-warning" id="pauseWarning" role="alert" hidden></div>
+
       <section class="primary-grid">
         <section class="panel command-panel">
           <div class="panel-head">
@@ -130,7 +132,7 @@
               </label>
               <input id="currentSlider" type="range" min="8" max="32" step="1" value="8" disabled />
               <p class="guard-line" id="autopilotGuard" hidden>
-                Modalità <span id="autopilotGuardMode">--</span> attiva. Per mantenere la corrente scelta seleziona <b>Manuale</b>.
+                Modalità <span id="autopilotGuardMode">--</span>. Seleziona <b>Manuale</b> e attendi la conferma prima di avviare o applicare la corrente.
               </p>
 
               <div class="button-grid main-actions">
@@ -414,12 +416,12 @@
           <div class="manual-card">
             <span>Accesso</span>
             <strong>Sola lettura</strong>
-            <small>Il gateway mostra i dati e consente solo Stop. I comandi si abilitano nella configurazione del gateway. Il pannello in alto indica i limiti di corrente configurati.</small>
+            <small>Il gateway mostra i dati e consente solo Stop. In monitoraggio Stop richiede l’arresto senza impostare una pausa. I limiti configurati sono indicati in alto.</small>
           </div>
           <div class="manual-card">
             <span>Stato</span>
             <strong>In attesa o in carica?</strong>
-            <small>Avvio autorizzato significa che la wallbox attende l’auto. Per verificare l’erogazione controlla la corrente reale. Il valore impostato indica solo il limite richiesto.</small>
+            <small>Controlla corrente e potenza per verificare l’erogazione. I trattini indicano una misura assente. Il valore impostato indica solo il limite richiesto.</small>
           </div>
           <div class="manual-card">
             <span>Controllo manuale</span>
@@ -439,13 +441,13 @@
           <div class="manual-card">
             <span>Arresto</span>
             <strong>Stop wallbox</strong>
-            <small>Invia la richiesta di arresto e mette in pausa la regolazione. Verifica l’esito e la corrente reale. Se il gateway è irraggiungibile lo stop da qui non è garantito.</small>
+            <small>In monitoraggio richiede solo l’arresto. Con i comandi abilitati richiede anche il salvataggio della pausa. Verifica l’esito e la corrente reale. Se il gateway è irraggiungibile verifica la wallbox sul posto.</small>
           </div>
         </div>
       </section>
     </main>
 
     <div class="toast" id="toast" role="status" hidden></div>
-    <script src="/static/app.js?v=public-1"></script>
+    <script src="/static/app.js?v=public-2"></script>
   </body>
 </html>

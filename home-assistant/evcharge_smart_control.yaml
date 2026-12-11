@@ -24,6 +24,8 @@ rest:
           - cooldown_remaining_s
           - autopilot_dry_run
           - control_config
+          - pause_persisted
+          - pause_warning
   - resource: !secret evcharge_access_url
     headers:
       Authorization: !secret evcharge_authorization
@@ -42,9 +44,13 @@ template:
         availability: "{{ has_value('sensor.evcharge_gateway') }}"
         state: >-
           {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
-          {% if not w.get('connected') %}Collegamento assente
-          {% elif w.get('instant_current_a') | float(0) > 0.5 %}In carica
+          {% set amps = w.get('instant_current_a') %}
+          {% set watts = w.get('ev_power_w') %}
+          {% if not w.get('connected') or not state_attr('sensor.evcharge_gateway', 'wallbox_operational') %}Collegamento assente
+          {% elif is_number(amps) and amps | float > 0.5 %}In carica
+          {% elif not is_number(amps) and is_number(watts) and watts | float > 150 %}In carica
           {% elif w.get('ev_connected') is false %}Auto scollegata
+          {% elif not is_number(amps) and not is_number(watts) %}Assorbimento non verificato
           {% elif w.get('ev_connected') is true %}Collegata · in attesa
           {% else %}Stato auto incerto{% endif %}
       - name: EVCharge Current
@@ -54,8 +60,19 @@ template:
         state_class: measurement
         availability: >-
           {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
-          {{ has_value('sensor.evcharge_gateway') and w.get('connected') and is_number(w.get('instant_current_a')) }}
+          {{ has_value('sensor.evcharge_gateway') and state_attr('sensor.evcharge_gateway', 'wallbox_operational')
+             and w.get('connected') and is_number(w.get('instant_current_a')) }}
         state: "{{ (state_attr('sensor.evcharge_gateway', 'wallbox') or {}).get('instant_current_a') }}"
+      - name: EVCharge Power
+        unique_id: evcharge_power
+        device_class: power
+        unit_of_measurement: W
+        state_class: measurement
+        availability: >-
+          {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
+          {{ has_value('sensor.evcharge_gateway') and state_attr('sensor.evcharge_gateway', 'wallbox_operational')
+             and w.get('connected') and is_number(w.get('ev_power_w')) }}
+        state: "{{ (state_attr('sensor.evcharge_gateway', 'wallbox') or {}).get('ev_power_w') }}"
       - name: EVCharge Grid
         unique_id: evcharge_grid
         device_class: power
@@ -112,7 +129,7 @@ rest_command:
     headers:
       Authorization: !secret evcharge_authorization
     content_type: application/json
-    payload: '{{ {"amps": amps | int, "source": "MANUAL", "reason": "ha_manual"} | to_json }}'
+    payload: '{{ {"amps": amps | int, "source": "MANUAL", "manual_session": manual_session, "reason": "ha_manual"} | to_json }}'
     timeout: 15
   evcharge_stop:
     url: !secret evcharge_stop_url
@@ -133,7 +150,7 @@ rest_command:
 
 script:
   evcharge_stop:
-    alias: EVCharge · Ferma e sospendi
+    alias: EVCharge · Stop wallbox
     mode: single
     sequence:
       # Independent of the cached access flag, telemetry and session state.
@@ -143,6 +160,27 @@ script:
         continue_on_error: true
       - action: rest_command.evcharge_stop
         response_variable: reply
+      - if: >-
+          {{ reply.content is mapping and
+             (reply.content.get('pause_persisted') is false or
+              (reply.content.get('pause_warning') or reply.content.get('warning') or '') | length > 0) }}
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: evcharge_pause_unsaved
+              title: EV Charge · Pausa non salvata
+              message: >-
+                Il Raspberry non ha salvato la pausa. Al riavvio può riprendere la modalità precedente.
+                Verifica lo stato della wallbox e la memoria del Raspberry. Per confermare la pausa
+                ripeti Stop con i comandi abilitati.
+            continue_on_error: true
+        else:
+          - if: "{{ reply.content is mapping and reply.content.get('pause_persisted') is true }}"
+            then:
+              - action: persistent_notification.dismiss
+                data:
+                  notification_id: evcharge_pause_unsaved
+                continue_on_error: true
       - if: "{{ reply.status != 200 or reply.content is not mapping or reply.content.get('ok') is not true }}"
         then:
           - stop: "Stop non confermato dal gateway. Controlla la wallbox."
@@ -192,9 +230,18 @@ script:
                     error: true
               - if: "{{ operation == 'manual' }}"
                 then:
+                  - if: >-
+                      {{ mode_reply.content.get('mode') != 'manual' or
+                         mode_reply.content.get('manual_session') is not string or
+                         not (mode_reply.content.get('manual_session') | trim) or
+                         is_state('script.evcharge_stop', 'on') }}
+                    then:
+                      - stop: "Sessione manuale non confermata o Stop in corso. Avvio annullato."
+                        error: true
                   - action: rest_command.evcharge_target
                     data:
                       amps: "{{ amps }}"
+                      manual_session: "{{ mode_reply.content['manual_session'] }}"
                     response_variable: target_reply
                   - if: "{{ target_reply.status != 200 or target_reply.content is not mapping or target_reply.content.get('ok') is not true }}"
                     then:

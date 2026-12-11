@@ -175,7 +175,7 @@ def start_http_server(
             "control_config", "esphome_host", "esphome_port",
             "wallbox_operational", "wallbox_operational_source", "target_amps",
             "target_reason", "cooldown_remaining_s", "restart_lockout", "safety_state",
-            "manual_override_remaining_s",
+            "manual_override_remaining_s", "manual_session", "pause_persisted", "pause_warning", "log_dropped",
         )
         compact = {key: status.get(key) for key in top_level_keys if key in status}
         compact["sensors"] = {key: sensors.get(key) for key in sensor_keys if key in sensors}
@@ -476,14 +476,22 @@ def start_http_server(
                         amps = payload.get("amps", payload.get("current_a"))
                         normalized = normalize_current_write_command(current_command, amps)
                         if not dry_run and smart:
+                            epoch = smart.manual_epoch(payload.get("manual_session"))
+                            if epoch is None:
+                                self._send_json(409, {"ok": False, "error": "select manual mode again before applying current"})
+                                return
                             with smart.current_actuation(
                                 int(normalized.split(":", 1)[1]),
+                                expected_epoch=epoch,
                                 admission_at_wire_only=normalized.split(":", 1)[0] != "CC",
                             ):
                                 response = kitcom.set_current(
                                     amps=amps, command=current_command, dry_run=False,
                                     confirm=confirm, source=source, reason=reason,
                                 )
+                            if smart.manual_epoch(payload.get("manual_session")) != epoch:
+                                self._send_json(409, {"ok": False, "error": "current superseded by stop or mode change"})
+                                return
                         else:
                             response = kitcom.set_current(
                                 amps=amps, command=current_command, dry_run=dry_run,
@@ -623,8 +631,10 @@ def make_wallbox_reader(
         if kitcom_ok:
             setpoint = parse_int(values.get("cc")) or parse_int(values.get("ccs")) or parse_int(values.get("ccel"))
             state_value = str(values.get("state") or "").strip()
-            instant = parse_float(values.get("cci")) or 0.0
-            charging = state_value in {"C", "E"} or instant > 0.5
+            instant = parse_float(values.get("cci"))
+            if instant is not None and not 0 <= instant <= 32:
+                instant = None
+            charging = instant is not None and instant > 0.5
             # Mappa completa dal firmware: include J/D/I (prima cadevano in None).
             ev_connected = kitcom_ev_connected(state_value)
             status_label = f"KitComState:{state_value}" if state_value else "Managed"
@@ -633,8 +643,10 @@ def make_wallbox_reader(
             rs485_setpoint = rs485_values["max_assignable_current_a"] or rs485_values["rated_current_a"]
             setpoint = None if rs485_setpoint is None else int(round(rs485_setpoint))
             state_value = ""
-            instant = rs485_values["phase1_instant_current_a"] or 0.0
-            charging = instant > 0.5
+            instant = rs485_values["phase1_instant_current_a"]
+            if instant is not None and not 0 <= instant <= 32:
+                instant = None
+            charging = instant is not None and instant > 0.5
             ev_connected = None
             status_label = "Charging" if charging else "Managed"
             mode_label = "Modbus"
@@ -646,7 +658,7 @@ def make_wallbox_reader(
             mode=mode_label,
             setpoint_a=setpoint,
             instant_current_a=instant,
-            ev_power_w=instant * voltage,
+            ev_power_w=instant * voltage if instant is not None else None,
             ev_connected=ev_connected,
             charging=charging,
             raw={

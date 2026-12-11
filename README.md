@@ -23,6 +23,8 @@ The native driver was developed on a Green'Up installation. Compatibility across
 
 ## Start here
 
+**Upgrading from beta.1 or beta.2?** Update the gateway and [optional HA package](home-assistant/README.md) together, then reload the browser. The [manual API](docs/KITCOM_USB.md#manual-control-and-stop) now requires a fresh manual session. On the dashboard select **Manuale** before Start or Apply. Stop remains accessible independently. Read the [upgrade and recovery instructions](docs/INSTALL.md#5-upgrade-or-roll-back) first.
+
 Open [Releases](https://github.com/zampix1/evcharge-legrand/releases) and choose a beta. Download the `evcharge-legrand-v*.zip` asset and its matching `.zip.sha256` file. Follow the [archive verification steps](docs/INSTALL.md#verify-the-download) before installation.
 
 From the extracted directory, preview settings without installing software or opening a serial device.

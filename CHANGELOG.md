@@ -1,5 +1,18 @@
 # Release notes
 
+## v0.1.0-beta.3 · 2026-12-11
+
+This beta fixes a race where a delayed manual request could authorize charging after Stop. It also removes synchronous log writes from the watchdog and tightens KitCom reply checks.
+
+**Upgrade the gateway, dashboard and optional Home Assistant package together.** Select Manuale before using Start or Apply. Custom manual clients must pass the `manual_session` returned by the mode request. Old or missing sessions are rejected. Stop remains available with the usual authentication, including in monitor mode.
+
+- Stop invalidates pending requests and the previous manual session. A fresh selection creates a new session. The dashboards distinguish a confirmed stop request from a pause that could not be saved.
+- The electrical watchdog requests Stop before logging. A bounded background queue prevents blocked storage from delaying stop requests and retries. The 15-second measurement age ceiling and electrical checks remain in place.
+- Start and Stop require the corresponding KitCom acknowledgement. Active current changes require a matching readback. Missing measurements stay unknown, distinct from a measured zero.
+- The installer requires monitoring mode for upgrades and rollback. It preserves the previous release link on failure and supports `--recover` for interrupted installations.
+
+See the [API changes](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.3/docs/KITCOM_USB.md), [HA guide](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.3/home-assistant/README.md) and [upgrade procedure](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.3/docs/INSTALL.md#5-upgrade-or-roll-back). Validation uses simulated devices and isolated test services. Physical timing, ARM64 commissioning and live HA checks remain open.
+
 ## v0.1.0-beta.2 · 2026-12-11
 
 This update changes CI, release packaging and documentation only. The gateway, installer, dashboard and Home Assistant integration are unchanged. If you already run beta.1, you can keep your installation as it is.
