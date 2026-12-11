@@ -23,6 +23,7 @@ const state = {
   solarHoverTs: null,
   solarLayout: null,
   wallboxOperational: false,
+  kitcomFresh: false,
   operationalSource: "none",
   backend: "kitcom_usb",
   kitcomCurrentCommand: "CC",
@@ -152,7 +153,10 @@ async function confirmCommandReadback(expectation) {
     return Object.entries(expectation.fields).every(([key, value]) => result.config && result.config[key] === value);
   }
   const result = await getJsonAllowFalse("/api/kitcom/current/snapshot", 8000);
-  return result.ok !== false && Number((result.values || {}).cc) === expectation.fields.amps;
+  const age = numberOrNull(result.kitcom_age_s ?? result.freshness_s);
+  return result.ok === true && result.read_ok !== false && result.kitcom_stale !== true
+    && age != null && age >= 0 && age <= 15
+    && numberOrNull(result.values?.cc) === expectation.fields.amps;
 }
 
 function setText(id, value) {
@@ -167,7 +171,7 @@ function fmt(value, digits = 1, fallback = "--") {
 }
 
 function numberOrNull(value) {
-  if (value == null || value === "" || typeof value === "boolean") return null;
+  if (value == null || (typeof value !== "string" && typeof value !== "number") || String(value).trim() === "") return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 }
@@ -322,6 +326,7 @@ function getJsonAllowFalse(url, timeoutMs = 8000) {
 
 async function postJson(url, payload = {}) {
   if (!state.controlEnabled && url !== "/api/control/stop") throw new Error("Gateway in sola lettura.");
+  const version = state.commandVersion;
   let bodyPayload = payload;
   if (
     (url.startsWith("/api/control/") ||
@@ -337,7 +342,9 @@ async function postJson(url, payload = {}) {
   }
   const expectation = commandExpectation(url, bodyPayload);
   if (expectation && state.uncertainCommand && expectation.key === state.uncertainCommand.key) {
-    if (await confirmCommandReadback(expectation).catch(() => false)) {
+    const confirmed = await confirmCommandReadback(expectation).catch(() => false);
+    if (version !== state.commandVersion) return;
+    if (confirmed) {
       state.uncertainCommand = null;
       retainSubmittedEdits(expectation);
       return { ok: true, readback_confirmed: true };
@@ -347,13 +354,16 @@ async function postJson(url, payload = {}) {
     throw error;
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+  // Start may need a status poll, preparation and authorization. Stop can
+  // still preempt this request independently while the gateway is busy.
+  const timeout = setTimeout(() => controller.abort(), url === "/api/control/target-current" ? 45000 : 20000);
   try {
     const response = await fetch(url, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(bodyPayload), signal: controller.signal,
     });
     const data = await response.json();
+    if (version !== state.commandVersion) return;
     if (!response.ok || data.ok === false) {
       if (url === "/api/control/stop" && (data.warning || data.pause_warning || data.pause_persisted === false)) {
         showPauseWarning(data, true);
@@ -365,11 +375,14 @@ async function postJson(url, payload = {}) {
     retainSubmittedEdits(expectation);
     return data;
   } catch (error) {
+    if (version !== state.commandVersion) return;
     if (error.commandRejected) throw error;
     retainSubmittedEdits(expectation);
     state.uncertainCommand = expectation;
     setText("lastCommand", "Risposta non ricevuta: verifico la lettura del Raspberry…");
-    if (await confirmCommandReadback(expectation).catch(() => false)) {
+    const confirmed = await confirmCommandReadback(expectation).catch(() => false);
+    if (version !== state.commandVersion) return;
+    if (confirmed) {
       state.uncertainCommand = null;
       return { ok: true, readback_confirmed: true };
     }
@@ -400,6 +413,7 @@ function syncManualSession(data) {
 
 function manualRequest() {
   if (!state.manualSession || state.stopping) throw new Error("Seleziona Manuale e attendi la conferma della modalità.");
+  if (!state.kitcomFresh || !state.wallboxOperational) throw new Error("Attendi una lettura KitCom aggiornata.");
   return { amps: manualTargetAmps(), manual_session: state.manualSession };
 }
 
@@ -526,15 +540,39 @@ function kitcomStateLabel(raw) {
 
 // State C acknowledges authorization, not energy delivery. Read the current
 // snapshot, never the previous command response (which can still contain C).
+// The gateway owns the expiry threshold. Never infer freshness from the HTTP
+// request succeeding or use a command echo as the latest USB measurement.
+function kitcomFreshness(control) {
+  const age = numberOrNull(control?.kitcom_age_s);
+  const known = control?.ok !== false && age != null && age >= 0;
+  const raw = control?.wallbox?.raw?.kitcom || control?.kitcom;
+  const currentFresh = known && age <= 15 && control.kitcom_stale === false
+    && control.wallbox_operational_source !== "rs485_modbus";
+  const fresh = currentFresh && raw?.ok !== false && raw?.read_ok !== false;
+  const stale = known && (control.kitcom_stale === true || age > 15);
+  return { fresh, currentFresh, stale, age: known ? age : null };
+}
+
+function updateKitcomFreshness(data) {
+  const { fresh, stale, age } = kitcomFreshness(data);
+  state.kitcomFresh = fresh;
+  const label = fresh ? "Valida" : stale ? "Scaduta" : "Non disponibile";
+  setText("kitcomAge", age == null ? label : label + " · " + fmt(age, 1) + " s");
+  $("kitcomAge")?.classList.toggle("unavailable", !fresh);
+}
+
 function wallboxChargePresentation(control) {
   const wallbox = control && control.wallbox || {};
   const rawKitcom = wallbox.raw && wallbox.raw.kitcom || control && control.kitcom || {};
-  const useKitcomState = control && control.wallbox_operational_source !== "rs485_modbus"
-    && rawKitcom.ok !== false && rawKitcom.read_ok !== false;
+  const { fresh, currentFresh, stale } = kitcomFreshness(control);
+  const rs485 = control?.wallbox_operational_source === "rs485_modbus";
+  const useKitcomState = fresh && !rs485;
   const statusMatch = String(wallbox.status || "").match(/^KitComState:([A-Z])$/i);
   const code = useKitcomState
     ? String(rawKitcom.values && rawKitcom.values.state || (statusMatch && statusMatch[1]) || "").trim().toUpperCase() : "";
-  const operational = Boolean(control && control.ok !== false && control.wallbox_operational === true && wallbox.connected !== false);
+  const rs485Age = numberOrNull(control?.rs485_age_s);
+  const recent = rs485 ? rs485Age != null && rs485Age >= 0 && rs485Age <= 15 : currentFresh;
+  const operational = Boolean(recent && control.ok !== false && control.wallbox_operational === true && wallbox.connected !== false);
   const instant = operational ? numberOrNull(wallbox.instant_current_a) : null;
   const powerW = operational ? numberOrNull(wallbox.ev_power_w) : null;
   const hasMeasurement = instant != null || powerW != null;
@@ -546,40 +584,27 @@ function wallboxChargePresentation(control) {
   const connectedState = ["B", "C", "D", "E", "F", "G", "H", "I", "J"].includes(code);
   const plugged = !operational ? null : connectedState ? true : ["A", "S"].includes(code) ? false
     : typeof wallbox.ev_connected === "boolean" ? wallbox.ev_connected : null;
-  const unknownDraw = operational && !hasMeasurement && plugged !== false && !["I", "R", "Z"].includes(code);
-  const sessionLabel = !operational ? "Stato non disponibile" : measuredDraw
+  const unknownDraw = operational && !hasMeasurement;
+  const sessionLabel = !operational ? (stale && !rs485 ? "Lettura KitCom scaduta" : "Stato non disponibile") : measuredDraw
     ? `In carica${code ? ` · stato ${code}` : ""}`
+    : unknownDraw && plugged === false ? "Auto non collegata · misura assente"
     : unknownDraw ? `Assorbimento non verificato${code ? ` (${code})` : ""}` : code ? kitcomStateLabel(code)
       : plugged === true ? "Auto collegata · in attesa" : plugged === false ? "Auto non collegata" : "Stato non confermato";
   return { code, operational, charging, plugged, sessionLabel, activeState, hasMeasurement, unknownDraw, instant, powerW };
 }
 
-function mergeValues(target, source) {
-  if (!source || typeof source !== "object") return target;
-  Object.entries(source).forEach(([key, value]) => {
-    if (value != null && value !== "") target[key] = value;
-  });
-  return target;
-}
-
 function kitcomValuesFromControl(data) {
-  const values = {};
-  const wallbox = data && data.wallbox ? data.wallbox : {};
-  const rawKitcom = wallbox.raw && wallbox.raw.kitcom ? wallbox.raw.kitcom : (data.kitcom || {});
-  mergeValues(values, rawKitcom.values);
-  const response = data && data.last_command && data.last_command.response ? data.last_command.response : {};
-  mergeValues(values, response.before && response.before.values);
-  mergeValues(values, response.after && response.after.values);
-  if (Array.isArray(response.writes)) {
-    response.writes.forEach((write) => mergeValues(values, write && write.values));
-  }
-  return values;
+  if (!kitcomFreshness(data).fresh) return {};
+  const raw = data.wallbox?.raw?.kitcom || data.kitcom;
+  return raw?.values || {};
 }
 
 function requestedLimitFromControl(data) {
   const decisionTarget = numberOrNull(data && data.target_amps);
   if (decisionTarget != null) return decisionTarget;
-  const commandTarget = numberOrNull(data && data.last_command && data.last_command.target_amps);
+  const age = numberOrNull(data?.last_command_age_s);
+  if (data?.last_command?.ok !== true || age == null || age < 0 || age > 15) return null;
+  const commandTarget = numberOrNull(data.last_command.target_amps);
   if (commandTarget != null) return commandTarget;
   const planned = data && data.last_command && data.last_command.response && data.last_command.response.planned_command;
   const match = typeof planned === "string" ? planned.match(/:(\d+)/) : null;
@@ -698,11 +723,12 @@ function updateOperationalSummary(data) {
   const kitcomValues = kitcomValuesFromControl(data);
   const actuation = data.actuation_backend || (data.control_config && data.control_config.actuation_backend) || "--";
   const source = data.wallbox_operational_source || "none";
-  const { sessionLabel: stateLabel, instant: current, powerW } = wallboxChargePresentation(data);
+  const { operational, sessionLabel: stateLabel, instant: current, powerW } = wallboxChargePresentation(data);
   const mode = wallbox.mode || (data.wallbox_operational_source === "rs485_modbus" ? "Modbus" : "--");
   const powerKw = powerW === null ? null : powerW / 1000;
-  const requested = requestedLimitFromControl(data);
-  const effective = effectiveLimitFromControl(data, kitcomValues);
+  const freshLimit = operational && kitcomFreshness(data).fresh;
+  const requested = freshLimit ? requestedLimitFromControl(data) : null;
+  const effective = freshLimit ? effectiveLimitFromControl(data, kitcomValues) : null;
   const reason = data.target_reason || (data.decision && data.decision.reason) || "--";
   const decision = data.decision || {};
   const details = decision.details || {};
@@ -711,13 +737,13 @@ function updateOperationalSummary(data) {
   setText("opsBackend", actuation === source ? operationalLabel(source) : `${operationalLabel(actuation)} / ${operationalLabel(source)}`);
   setText("opsBackendDetail", `Provider ${data.sensor_source || "--"}`);
   setText("opsWallboxState", stateLabel);
-  setText("opsWallboxMode", mode);
+  setText("opsWallboxMode", operational ? mode : "--");
   setText("opsCurrent", ampText(current, 1));
   setText("opsPower", powerKw == null ? "-- kW" : `${fmt(powerKw, 2)} kW`);
   setText("opsRequestedLimit", ampText(requested, 0));
   setText("opsRequestedDetail", data.owner ? `${data.owner} / ${data.effective_mode || data.mode || "--"}` : "--");
   setText("opsEffectiveLimit", ampText(effective, 0));
-  setText("opsLimitDetail", limitDetail(data, kitcomValues, requested, effective));
+  setText("opsLimitDetail", freshLimit ? limitDetail(data, kitcomValues, requested, effective) : "--");
   const [reasonIt, lampClass] = reasonToItalian(reason);
   setText("opsReason", reasonIt);
   const grid = details.grid_total_w ?? data.sensors?.grid_total_w;
@@ -771,7 +797,7 @@ async function refreshAccess() {
 
 function applyButtonState() {
   const locked = !state.controlEnabled || state.busy || state.stopping;
-  const offline = !state.wallboxOperational;
+  const offline = !state.wallboxOperational || !state.kitcomFresh;
   document.querySelectorAll("button").forEach((button) => {
     if (button.id === "stopBtn") button.disabled = state.stopping;
     else if (button.id === "refreshBtn") button.disabled = false;
@@ -791,13 +817,14 @@ function applyButtonState() {
   const guard = $("wallboxCommandGuard");
   if (guard) {
     guard.hidden = !offline;
-    guard.textContent = "Collegamento non operativo. Se invii Stop, verifica l’arresto sulla wallbox.";
+    guard.textContent = "In attesa di dati KitCom aggiornati. Se invii Stop, verifica l’arresto sulla wallbox.";
   }
 }
 
 function markWallboxOffline() {
   syncManualSession(null);
   state.wallboxOperational = false;
+  state.wallboxSetpoint = null;
   if (document.body) {
     document.body.classList.remove("is-charging", "is-online");
     document.body.classList.add("is-offline");
@@ -814,6 +841,7 @@ function markWallboxOffline() {
 }
 
 function updateOperationalWallbox(data) {
+  updateKitcomFreshness(data);
   if (!data || data.ok === false) {
     markWallboxOffline();
     setText("heroSession", "Stato non disponibile");
@@ -821,14 +849,14 @@ function updateOperationalWallbox(data) {
     return;
   }
   const wallbox = data.wallbox || {};
-  const rawKitcom = wallbox.raw && wallbox.raw.kitcom ? wallbox.raw.kitcom : {};
+  const rawKitcom = state.kitcomFresh ? wallbox.raw?.kitcom || {} : {};
   const charge = wallboxChargePresentation(data);
   const operational = charge.operational;
   const source = data.wallbox_operational_source || wallbox.mode || "none";
   state.wallboxOperational = operational;
   state.operationalSource = source;
   state.backend = data.actuation_backend || state.backend;
-  state.wallboxSetpoint = operational ? numberOrNull(wallbox.setpoint_a) : null;
+  state.wallboxSetpoint = operational && state.kitcomFresh ? numberOrNull(wallbox.setpoint_a) : null;
 
   if (!operational) {
     markWallboxOffline();
@@ -934,8 +962,13 @@ function heroBannerPresentation(control) {
   const remaining = seconds != null && seconds > 0 ? ` Attesa residua: ${Math.ceil(seconds)} s.` : "";
 
   const station = wallbox.raw || {};
-  const kitState = String(station.kitcom?.values?.state || "").trim().toUpperCase();
-  const word = station.rs485?.ok === true ? numberOrNull(station.rs485_values?.error_word) : null;
+  // A recent fault response may be valid even when it lacks a live CC.
+  const faultAge = kitcomFreshness(control).age;
+  const kitState = faultAge != null && faultAge <= 15
+    ? String(station.kitcom?.values?.state || "").trim().toUpperCase() : "";
+  const wordAge = numberOrNull(control?.rs485_age_s);
+  const word = station.rs485?.ok === true && wordAge != null && wordAge >= 0 && wordAge <= 15
+    ? numberOrNull(station.rs485_values?.error_word) : null;
   if (["R", "Z"].includes(kitState) || (word != null && word > 0)) {
     const report = [kitState ? "KitCom " + kitState : "",
       word > 0 ? "RS485 0x" + word.toString(16).toUpperCase().padStart(4, "0") : ""].filter(Boolean).join(" · ");
@@ -966,6 +999,10 @@ function heroBannerPresentation(control) {
     return result("idle", charging ? "Pausa richiesta · arresto in corso" : "Ricarica in pausa",
       "La ripartenza automatica è sospesa. Premi Raspi Auto per riprendere; le protezioni restano attive.");
   }
+  if (!operational && kitcomFreshness(control).stale) {
+    return result("warn", "Lettura KitCom scaduta",
+      "Corrente, potenza e stato del cavo da verificare. Attendo una nuova lettura dalla wallbox.");
+  }
   if (control.restart_lockout === true || safety === "recovery" || /^safety_restart_/.test(reason)) {
     return result("warn", "Ripartenza protetta in attesa",
       `Il controller attende il tempo di sicurezza e misure fresche con margine prima di ripartire.${remaining}`);
@@ -977,6 +1014,8 @@ function heroBannerPresentation(control) {
   if (!["ok", "unknown", "cooldown", "guardrail"].includes(safety)) {
     return result("warn", "Stato di sicurezza da verificare", `Il controller segnala: ${safety}.`);
   }
+  if (unknownDraw && plugged === false) return result("warn", "Auto non collegata · misura assente",
+    "Lo stato del cavo è disponibile. Corrente e potenza non sono state misurate.");
   if (unknownDraw) return result("warn", activeState
     ? "Erogazione indicata · misura da verificare" : "Assorbimento non verificato",
     "Mancano le misure locali di corrente e potenza. Verifica lo stato sulla wallbox.");
@@ -1053,6 +1092,9 @@ function updateSmartControl(data) {
     state.pvThresholdAvailable = false;
     state.evThresholdAvailable = false;
     updateOperationalWallbox(data);
+    updateOperationalSummary(data);
+    updateKitcomCurrent(data);
+    updateKitcomModeSnapshot(data);
     syncGridBoostControl({});
     setText("chargePolicy", "Impostazioni non disponibili: attendo la risposta del Raspberry.");
     setText("smartMode", "--");
@@ -1148,7 +1190,7 @@ function updateSmartControl(data) {
   if (mode === "manual") $("smartManualBtn").classList.add("active");
   updateOperationalSummary(data);
   updateOperationalWallbox(data);
-  updateKitcomModeSnapshot((data.wallbox && data.wallbox.raw && data.wallbox.raw.kitcom) || data.kitcom || {},
+  updateKitcomModeSnapshot(state.kitcomFresh ? data.wallbox?.raw?.kitcom || data.kitcom || {} : { ok: false },
     wallboxChargePresentation(data).unknownDraw);
 }
 
@@ -1610,6 +1652,9 @@ function showControlUnavailable(error) {
   state.evThresholdAvailable = false;
   syncGridBoostControl({});
   updateOperationalWallbox({ ok: false });
+  updateOperationalSummary({ ok: false });
+  updateKitcomCurrent({ ok: false });
+  updateKitcomModeSnapshot({ ok: false });
   setText("opsWallboxState", "Stato non aggiornato");
   if (!state.lastLiveControl) {
     updateSmartControl({ ok: false, error: error.message });
@@ -1726,8 +1771,7 @@ function bindControls() {
 }
 
 window.addEventListener("resize", () => {
-  const sliderSetting = Number($("currentSlider").value);
-  drawGauge(numberOrNull($("instantCurrent").textContent), state.wallboxOperational ? sliderSetting : null);
+  drawGauge(numberOrNull($("instantCurrent").textContent), state.wallboxOperational ? state.wallboxSetpoint : null);
   drawSolarFollow();
 });
 

@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
@@ -84,7 +85,7 @@ class NativeWallboxReaderTests(unittest.TestCase):
         self.kitcom = Mock()
         self.rs485 = Mock()
         self.kitcom.current_snapshot.return_value = {
-            "ok": True, "freshness_s": 0.0,
+            "ok": True, "ts": time.time(), "freshness_s": 0.0,
             "values": {"state": "C", "cc": "16", "cci": "15.5"},
         }
         self.rs485.status.return_value = {"ok": False, "last_error": "not connected"}
@@ -114,15 +115,39 @@ class NativeWallboxReaderTests(unittest.TestCase):
                 self.assertEqual(snapshot.instant_current_a, 0.0 if value == "0" else None)
                 self.assertEqual(snapshot.ev_power_w, 0.0 if value == "0" else None)
 
-    def test_native_cache_expires_after_thirty_seconds(self) -> None:
+    def test_each_control_cycle_refreshes_usb_without_repolling_rs485(self):
+        for cc in (17, 14, 18):
+            self.kitcom.current_snapshot.return_value["values"]["cc"] = str(cc)
+            self.assertEqual(self.read(ControlConfig(), 230).setpoint_a, cc)
+        self.assertEqual(self.kitcom.current_snapshot.call_count, 3)
+        self.rs485.status.assert_called_once_with()
+
+    def test_expired_or_missing_timestamp_does_not_authorize_draw(self):
         with patch("evcharge_gateway.time.time", return_value=1000):
-            self.read(ControlConfig(), 230)
-        with patch("evcharge_gateway.time.time", return_value=1029):
-            self.read(ControlConfig(), 230)
-        self.kitcom.current_snapshot.assert_called_once_with()
-        with patch("evcharge_gateway.time.time", return_value=1030):
-            self.read(ControlConfig(), 230)
-        self.assertEqual(self.kitcom.current_snapshot.call_count, 2)
+            self.kitcom.current_snapshot.return_value["ts"] = 985
+            self.assertTrue(self.read(ControlConfig(), 230).charging)
+            for stamp in (None, 984.99, 1001, float("nan")):
+                with self.subTest(stamp=stamp):
+                    self.kitcom.current_snapshot.return_value["ts"] = stamp
+                    observed = self.read(ControlConfig(), 230)
+                    self.assertFalse(observed.connected)
+                    self.assertIsNone(observed.instant_current_a)
+                    self.assertIsNone(observed.setpoint_a)
+
+    def test_failed_usb_poll_requires_new_rs485_even_during_diagnostic_cache_window(self):
+        registers = [0] * 19
+        registers[18] = 1550
+        self.rs485.status.side_effect = [
+            {"ok": True, "ts": time.time(), "start_register": 0xB000, "registers": registers},
+            {"ok": False, "last_error": "offline"},
+        ]
+        with patch("evcharge_gateway.time.monotonic", side_effect=[1000, 1001]):
+            self.assertTrue(self.read(ControlConfig(), 230).charging)
+            self.kitcom.current_snapshot.return_value = {"ok": False}
+            observed = self.read(ControlConfig(), 230)
+        self.assertEqual(self.rs485.status.call_count, 2)
+        self.assertFalse(observed.connected)
+        self.assertIsNone(observed.instant_current_a)
 
     def test_failed_native_transports_return_disconnected(self) -> None:
         self.kitcom.current_snapshot.return_value = {"ok": False, "last_error": "offline"}
@@ -138,11 +163,14 @@ class NativeWallboxReaderTests(unittest.TestCase):
         registers[12] = 3200
         registers[17] = 1600
         registers[18] = 1550
-        self.rs485.status.return_value = {"ok": True, "start_register": 0xB000, "registers": registers}
+        self.rs485.status.return_value = {"ok": True, "ts": time.time(), "start_register": 0xB000, "registers": registers}
         snapshot = self.read(ControlConfig(), 230)
         self.assertEqual(snapshot.raw["operational_source"], "rs485_modbus")
         self.assertEqual(snapshot.setpoint_a, 16)
         self.assertEqual(snapshot.instant_current_a, 15.5)
+        expired = snapshot.fresh_view(time.time() + 16)
+        self.assertFalse(expired.connected)
+        self.assertIsNone(expired.ev_power_w)
         self.assertTrue(snapshot.charging)
         self.assertIsNone(snapshot.ev_connected)
 
@@ -173,12 +201,12 @@ class NativeHTTPTests(unittest.TestCase):
             cls.server = start_http_server(cls.smart, cls.kitcom, cls.rs485, "127.0.0.1", 0, "web", access=Access("P" * 24, "T" * 24, True, ""))
 
     def setUp(self) -> None:
-        self.smart.reset_mock()
+        self.smart.reset_mock(side_effect=True)
         self.kitcom.reset_mock()
         self.rs485.reset_mock()
         self.smart.status.return_value = {
             "ok": True, "actuation_backend": "kitcom_usb", "wallbox_operational": True,
-            "wallbox_operational_source": "kitcom_usb",
+            "wallbox_operational_source": "kitcom_usb", "kitcom_age_s": 0, "kitcom_stale": False,
             "wallbox": {"connected": True, "status": "KitComState:B", "setpoint_a": 16,
                 "raw": {"kitcom": {"ok": True, "connected": True, "read_ok": True, "freshness_s": 0, "values": {"state": "B", "cc": "16"}}}},
         }
@@ -272,6 +300,7 @@ class NativeHTTPTests(unittest.TestCase):
         self.smart.manual_epoch.assert_called_with("test")
         self.smart.current_actuation.assert_called_once_with(16, expected_epoch=7, admission_at_wire_only=False)
         self.assertFalse(self.kitcom.set_current.call_args.kwargs["dry_run"])
+        self.smart.publish_current_readback.assert_called_once_with(self.kitcom.set_current.return_value, 7)
 
     def test_stop_during_live_readback_suppresses_stale_success(self):
         self.smart.manual_epoch.side_effect = [7, None]

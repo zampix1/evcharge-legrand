@@ -96,6 +96,7 @@ KITCOM_SLOW_SNAPSHOT_QUERIES = [
     "Error?",
 ]
 KITCOM_SLOW_SNAPSHOT_TTL_S = 600.0
+KITCOM_MAX_AGE_S = 15.0
 KITCOM_CURRENT_WRITE_COMMANDS = frozenset({"CC", "CCS", "CCEl"})
 KITCOM_RESET_COMMAND = "Reset"
 KITCOM_MODE_VALUES = {
@@ -254,6 +255,9 @@ def _snake_case(name: str) -> str:
         return name.lower()
     name = re.sub(r"(?<!^)(?=[A-Z])", "_", name).replace("-", "_")
     return name.lower()
+
+
+KITCOM_DIAGNOSTIC_FIELDS = frozenset(_snake_case(q.rstrip("?")) for q in KITCOM_SLOW_SNAPSHOT_QUERIES)
 
 
 def _parse_int_or_none(value: Any) -> int | None:
@@ -632,6 +636,27 @@ class KitComClient:
             result = self.query_on_open_handle(handle, query)
             payload["queries"][query] = result
             payload["values"].update(result.get("values") or {})
+        # A late frame received during CCS? or an optional diagnostic must
+        # never replace State? or CC?, or make a missing readback look valid.
+        # CCI has no query of its own. Only accept it from the fast poll.
+        if "State?" in selected and "CC?" in selected:
+            values = payload["values"]
+            for field in ("State", "CC", "CCS", "CCEl"):
+                result = payload["queries"].get(field + "?")
+                if result is None:
+                    continue
+                key = _snake_case(field)
+                values.pop(key, None)
+                value = result["values"].get(key)
+                if field != "State" and not re.fullmatch(r"[0-9]{1,2}", value or ""):
+                    continue
+                if value and _matches_ack(result["raw"], field, value):
+                    values[key] = value
+            values.pop("cci", None)
+            for query in KITCOM_CURRENT_SNAPSHOT_QUERIES:
+                fast = payload["queries"].get(query, {}).get("values", {})
+                if "cci" in fast:
+                    values["cci"] = fast["cci"]
         payload["ok"] = bool(payload["values"])
         payload["decoded"] = decode_kitcom_values(payload["values"])
         return payload
@@ -868,6 +893,7 @@ class KitComStatusService:
         payload.update(
             {
                 "operation": "kitcom_current_snapshot",
+                "freshness_s": None,
                 "read_only": True,
                 "write": False,
                 "guarded_write": False,
@@ -889,25 +915,39 @@ class KitComStatusService:
             serial_factory=self._serial_factory,
         )
         handle = None
-        slow_due = (time.time() - self._slow_values_ts) > KITCOM_SLOW_SNAPSHOT_TTL_S
-        queries = list(KITCOM_CURRENT_SNAPSHOT_QUERIES)
-        if slow_due:
-            queries += KITCOM_SLOW_SNAPSHOT_QUERIES
         try:
             handle = client._open()
+            # Evaluate the TTL inside the port lock, after earlier writes.
+            slow_due = not 0 <= time.time() - self._slow_values_ts < KITCOM_SLOW_SNAPSHOT_TTL_S
+            queries = list(KITCOM_CURRENT_SNAPSHOT_QUERIES)
+            if slow_due:
+                self._slow_values = {}
+                queries += KITCOM_SLOW_SNAPSHOT_QUERIES
             payload["connected"] = True
             payload["handshake_raw"] = client.handshake(handle)
             snapshot = client.snapshot_on_open_handle(handle, queries)
+            # Time of the actual poll, excluding time queued for the serial lock.
+            payload["ts"] = snapshot["ts"]
             payload["queries"] = snapshot["queries"]
+            # The first measurements age while later queries are still on
+            # the wire. Never label an overdue poll as a fresh USB reading.
+            elapsed = time.time() - snapshot["ts"]
+            if snapshot["ts"] > 0 and elapsed >= 0:
+                payload["freshness_s"] = elapsed
+            if payload["freshness_s"] is None or elapsed > KITCOM_MAX_AGE_S:
+                self._last_error = "expired or invalid current snapshot timestamp"
+                payload["last_error"] = self._last_error
+                return payload
             fresh_values = snapshot["values"] or {}
             if slow_due and fresh_values:
-                slow_keys = {_snake_case(query.rstrip("?")) for query in KITCOM_SLOW_SNAPSHOT_QUERIES}
-                slow_read = {key: value for key, value in fresh_values.items() if key in slow_keys}
-                if slow_read:
-                    self._slow_values.update(slow_read)
-                    self._slow_values_ts = time.time()
+                slow_read = {key: value for key, value in fresh_values.items() if key in KITCOM_DIAGNOSTIC_FIELDS}
+                # Refresh only fields actually seen, and bound repeat attempts
+                # even if a particular firmware omits every optional field.
+                self._slow_values = slow_read
+                self._slow_values_ts = time.time()
             # i valori diagnostici lenti (FM/BT/Initialized/Modbus/Error) restano
             # validi fra un refresh e l'altro: fondili sotto i valori correnti.
+            payload["diagnostics_ts"] = self._slow_values_ts if self._slow_values else None
             payload["values"] = {**self._slow_values, **fresh_values}
             payload["decoded"] = decode_kitcom_values(payload["values"])
             state_valid = kitcom_ev_connected(fresh_values.get("state")) is not None
@@ -915,10 +955,9 @@ class KitComStatusService:
             payload["read_ok"] = state_valid and current is not None and 8 <= current <= 32
             payload["ok"] = payload["read_ok"]
             if payload["ok"]:
-                self._last_success_ts = time.time()
+                self._last_success_ts = snapshot["ts"]
                 self._last_error = None
                 payload["last_successful_read_ts"] = self._last_success_ts
-                payload["freshness_s"] = 0.0
                 payload["last_error"] = None
             else:
                 self._last_error = "incomplete current snapshot: valid fresh State and CC required"
@@ -1251,6 +1290,9 @@ class KitComStatusService:
             if dry_run:
                 payload["ok"] = True
                 return payload
+            if planned_commands not in (["CAUOK"], ["CAUNOK"]):
+                self._slow_values = {}
+                self._slow_values_ts = 0.0
             for command in planned_commands:
                 def admit_write() -> dict[str, Any] | None:
                     if command == "CAUOK" and prepared_start is not None:
@@ -1263,7 +1305,11 @@ class KitComStatusService:
                         rejection = self.authorization_admission(payload["before"])
                         if rejection is not None:
                             return rejection
-                    return pre_write() if pre_write is not None else None
+                    refusal = pre_write() if pre_write is not None else None
+                    if command == "CAUOK" and refusal is None:
+                        # From here transmission may succeed even on an I/O error.
+                        payload["authorization_uncertain"] = True
+                    return refusal
 
                 result = client.write_command_on_open_handle(handle, command, pre_write=admit_write)
                 payload["writes"].append(result)
@@ -1283,6 +1329,19 @@ class KitComStatusService:
             if urgent_stop:
                 if payload["writes"] and payload["writes"][-1].get("ok"):
                     payload["after"] = client.snapshot_on_open_handle(handle, ["State?"])
+            elif planned_commands == ["CAUOK"]:
+                # Return immediately on an ambiguous authorization. Release
+                # the port before the controller attempts a priority stop.
+                if payload["writes"][-1]["ok"]:
+                    payload["after"] = client.snapshot_on_open_handle(handle, ["State?", "CC?"])
+                    active = payload["after"]["values"].get("state") in {"C", "E"}
+                    if active and prepared_start and not _matches_ack(
+                        payload["after"]["queries"]["CC?"]["raw"], "CC", str(prepared_start["amps"])
+                    ):
+                        payload["writes"][-1]["ok"] = False
+                        payload["warnings"].append("active CC differs from prepared start or is unconfirmed")
+                    else:
+                        payload["authorization_uncertain"] = False
             else:
                 payload["after"] = client.snapshot_on_open_handle(handle)
             payload["ok"] = bool(payload["writes"]) and all(item.get("ok") for item in payload["writes"])
@@ -1442,6 +1501,8 @@ class KitComStatusService:
             if dry_run:
                 payload["ok"] = True
                 return payload
+            self._slow_values = {}
+            self._slow_values_ts = 0.0
             result = client.write_reset_command_on_open_handle(handle)
             payload["writes"].append(result)
             if not result.get("response_seen"):

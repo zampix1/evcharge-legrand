@@ -26,6 +26,13 @@ and run the commands above from the extracted directory. See the
 [release procedure](PACKAGE.md) for publication criteria and
 [GitHub Releases](https://github.com/zampix1/evcharge-legrand/releases) for available builds.
 
+## Beta.4 regression coverage · 2026-12-12
+
+- Fake serial tests exercise independent fast and diagnostic queries, lock contention, partial responses, clock changes and expiry after 15 seconds. The Linux pseudo-terminal also checks that a current of zero stays distinguishable from an unavailable reading.
+- During simulated charging the controller changes the setpoint from 17 A to 14 A and back. The status shows the measured 12.55 A and 15.55 A. A later increase to 24 A with a simulated site import of 6400 W is rejected before that command reaches the fake serial port. These are test inputs, not recommended site settings.
+- Authenticated loopback tests cover the full and compact status endpoints, source-specific health, a delayed poll during Stop in monitor mode and priority withdrawal after an uncertain authorization.
+- Dashboard and Home Assistant checks cover age indicators, expired USB readings, RS485 fallback, manual controls and Stop. No physical station, vehicle or running HA instance participates in these tests.
+
 ## Local release checks · 2026-12-11
 
 ### Beta.3 regression coverage

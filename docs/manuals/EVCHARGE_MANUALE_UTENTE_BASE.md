@@ -4,6 +4,7 @@ Apri la dashboard attraverso il collegamento privato predisposto durante l’ins
 
 - **Sola lettura** mostra lo stato. Il gateway non regola la potenza e non interviene automaticamente. In monitoraggio **Stop wallbox** richiede solo l’arresto, anche se il misuratore manca.
 - **Comandi abilitati** indica che è stato abilitato il controllo. Ogni avvio richiede anche dati elettrici aggiornati e margine sufficiente.
+- **Lettura KitCom** mostra l’età del dato USB. Se è scaduta, attendi la nuova lettura prima di impostare la corrente. Stop resta disponibile.
 - **Richiesta** indica il limite impostato. Se leggi 12 A richiesti e 0 A reali, l’auto può essere ancora in attesa. I trattini indicano una misura mancante. Se mancano sia **Corrente** sia **Potenza**, verifica l’assorbimento sulla wallbox.
 
 Per la gestione automatica seleziona **Raspi Auto**. Per scegliere la corrente dalla dashboard web segui questi passaggi.

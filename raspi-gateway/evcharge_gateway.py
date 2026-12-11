@@ -14,17 +14,17 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from evcharge_access import Access, commissioning_error, finite, same_site, validate_settings
-from evcharge_kitcom import DEFAULT_KITCOM_PORT, KITCOM_AUTH_WRITE_CONFIRM, KITCOM_CURRENT_WRITE_CONFIRM, KitComStatusService, kitcom_ev_connected, normalize_current_write_command
+from evcharge_kitcom import DEFAULT_KITCOM_PORT, KITCOM_MAX_AGE_S, KITCOM_AUTH_WRITE_CONFIRM, KITCOM_CURRENT_WRITE_CONFIRM, KitComStatusService, kitcom_ev_connected, normalize_current_write_command
 from evcharge_rs485 import RS485StatusService
 from evcharge_smart import ControlConfig, SmartController, WallboxSnapshot
-
-
-WALLBOX_FRESH_SECONDS = 120.0
 
 
 def configure_kitcom_admission(kitcom: KitComStatusService, smart: SmartController | None) -> None:
     """Check all live CC/start paths at the serial write boundary, without I/O."""
     def wallbox_from_before(before: dict[str, Any]) -> WallboxSnapshot | None:
+        stamp = _number(before.get("ts"))
+        if stamp is None or not 0 <= time.time() - stamp <= KITCOM_MAX_AGE_S:
+            return None
         values = before.get("values") or {}
         state = str(values.get("state") or "").strip()
         connected = kitcom_ev_connected(state)
@@ -48,7 +48,7 @@ def configure_kitcom_admission(kitcom: KitComStatusService, smart: SmartControll
             connected=True, ev_connected=connected, charging=state in {"C", "E"},
             status=f"KitComState:{state}", setpoint_a=int(current),
             instant_current_a=actual_a, ev_power_w=actual_a * voltage if voltage else 0.0,
-            raw={"kitcom": {"ts": time.time(), "values": {"cc": str(int(current))}}},
+            raw={"kitcom": {"ts": stamp, "values": {"cc": str(int(current))}}},
         )
 
     def admission(amps: int, command: str, before: dict[str, Any], *, start: bool = False) -> dict[str, Any] | None:
@@ -175,6 +175,7 @@ def start_http_server(
             "control_config", "esphome_host", "esphome_port",
             "wallbox_operational", "wallbox_operational_source", "target_amps",
             "target_reason", "cooldown_remaining_s", "restart_lockout", "safety_state",
+            "kitcom_age_s", "kitcom_stale", "rs485_age_s", "control_enabled", "authorization_uncertain",
             "manual_override_remaining_s", "manual_session", "pause_persisted", "pause_warning", "log_dropped",
         )
         compact = {key: status.get(key) for key in top_level_keys if key in status}
@@ -197,7 +198,7 @@ def start_http_server(
             "read_ok": kitcom.get("read_ok", False),
             "skipped": kitcom_skipped,
             "read_status": kitcom_read_status,
-            "freshness_s": kitcom.get("freshness_s"),
+            "freshness_s": status.get("kitcom_age_s", kitcom.get("freshness_s")),
             "last_error": kitcom.get("last_error"),
             "values": {
                 key: kitcom_values.get(key)
@@ -245,11 +246,11 @@ def start_http_server(
         raw = wallbox.get("raw") if isinstance(wallbox, dict) else {}
         kitcom = raw.get("kitcom") if isinstance(raw, dict) and isinstance(raw.get("kitcom"), dict) else {}
         rs485 = raw.get("rs485") if isinstance(raw, dict) and isinstance(raw.get("rs485"), dict) else {}
-        kitcom_fresh = _number(kitcom.get("freshness_s"))
-        rs485_fresh = _number(rs485.get("freshness_s"))
-        operational_fresh = any(
-            age is not None and age < WALLBOX_FRESH_SECONDS for age in (kitcom_fresh, rs485_fresh)
-        )
+        kitcom_fresh = _number(smart_status.get("kitcom_age_s", kitcom.get("freshness_s")))
+        rs485_fresh = _number(smart_status.get("rs485_age_s", rs485.get("freshness_s")))
+        source = smart_status.get("wallbox_operational_source")
+        age = {"kitcom_usb": kitcom_fresh, "rs485_modbus": rs485_fresh}.get(source)
+        operational_fresh = age is not None and 0 <= age <= KITCOM_MAX_AGE_S
         operational = bool(smart_status.get("wallbox_operational") or (wallbox or {}).get("connected"))
 
         payload["connected"] = operational
@@ -489,6 +490,7 @@ def start_http_server(
                                     amps=amps, command=current_command, dry_run=False,
                                     confirm=confirm, source=source, reason=reason,
                                 )
+                                smart.publish_current_readback(response, epoch)
                             if smart.manual_epoch(payload.get("manual_session")) != epoch:
                                 self._send_json(409, {"ok": False, "error": "current superseded by stop or mode change"})
                                 return
@@ -562,21 +564,22 @@ def make_wallbox_reader(
     kitcom: KitComStatusService | None,
     rs485: RS485StatusService | None,
 ) -> Callable[[ControlConfig, float], WallboxSnapshot]:
-    """Read native wallbox state, reusing the bounded operational cache."""
-    operational_wallbox_cache: dict[str, Any] = {"ts": 0.0, "kitcom": None, "rs485": None}
-    operational_wallbox_cache_ttl_s = 30.0
+    """Poll KitCom once per control cycle. HTTP clients only read controller state."""
+    # RS485 is diagnostic. Do not mix an old RS485 value into a new failed USB poll.
+    rs485_cache: dict[str, Any] = {}
+    rs485_at: float | None = None
 
     def read_operational_wallbox(config: ControlConfig, voltage: float) -> WallboxSnapshot:
-        now = time.time()
-        cache_fresh = bool(operational_wallbox_cache["ts"] and now - float(operational_wallbox_cache["ts"]) < operational_wallbox_cache_ttl_s)
-        if cache_fresh:
-            kitcom_snapshot = operational_wallbox_cache.get("kitcom") or {"ok": False, "last_error": "KitCom cache empty"}
-            rs485_snapshot = operational_wallbox_cache.get("rs485") or {"ok": False, "last_error": "RS485 cache empty"}
-        else:
-            rs485_snapshot = rs485.status() if rs485 else {"ok": False, "last_error": "RS485 disabled"}
-            kitcom_snapshot = kitcom.current_snapshot() if kitcom else {"ok": False, "last_error": "KitCom disabled"}
-            if kitcom_snapshot.get("ok") or rs485_snapshot.get("ok"):
-                operational_wallbox_cache.update({"ts": time.time(), "kitcom": kitcom_snapshot, "rs485": rs485_snapshot})
+        nonlocal rs485_at, rs485_cache
+        now = time.monotonic()
+        if rs485 and (rs485_at is None or not 0 <= now - rs485_at < 30):
+            rs485_cache = rs485.status()
+            rs485_at = now
+        kitcom_snapshot = kitcom.current_snapshot() if kitcom else {"ok": False, "last_error": "KitCom disabled"}
+        if not kitcom_snapshot.get("ok") and rs485 and rs485_at != now:
+            rs485_cache = rs485.status()
+            rs485_at = now
+        rs485_snapshot = rs485_cache
 
         kitcom_ok = bool(kitcom_snapshot.get("ok"))
         rs485_ok = bool(rs485_snapshot.get("ok"))
@@ -587,21 +590,11 @@ def make_wallbox_reader(
                 "rs485": rs485_snapshot,
             })
 
-        values = kitcom_snapshot.get("values") if isinstance(kitcom_snapshot.get("values"), dict) else {}
-
         def parse_int(value: Any) -> int | None:
             try:
                 if value is None:
                     return None
                 return int(float(str(value).strip()))
-            except (TypeError, ValueError):
-                return None
-
-        def parse_float(value: Any) -> float | None:
-            try:
-                if value is None:
-                    return None
-                return float(str(value).strip())
             except (TypeError, ValueError):
                 return None
 
@@ -629,45 +622,31 @@ def make_wallbox_reader(
             "phase1_instant_current_a": rs485_scaled_current(0xB012),
         }
         if kitcom_ok:
-            setpoint = parse_int(values.get("cc")) or parse_int(values.get("ccs")) or parse_int(values.get("ccel"))
-            state_value = str(values.get("state") or "").strip()
-            instant = parse_float(values.get("cci"))
-            if instant is not None and not 0 <= instant <= 32:
-                instant = None
-            charging = instant is not None and instant > 0.5
-            # Mappa completa dal firmware: include J/D/I (prima cadevano in None).
-            ev_connected = kitcom_ev_connected(state_value)
-            status_label = f"KitComState:{state_value}" if state_value else "Managed"
-            mode_label = "KitCom"
-        else:
-            rs485_setpoint = rs485_values["max_assignable_current_a"] or rs485_values["rated_current_a"]
-            setpoint = None if rs485_setpoint is None else int(round(rs485_setpoint))
-            state_value = ""
-            instant = rs485_values["phase1_instant_current_a"]
-            if instant is not None and not 0 <= instant <= 32:
-                instant = None
-            charging = instant is not None and instant > 0.5
-            ev_connected = None
-            status_label = "Charging" if charging else "Managed"
-            mode_label = "Modbus"
-        operational_source = "kitcom_usb" if kitcom_ok else "rs485_modbus"
+            return WallboxSnapshot.from_kitcom(
+                kitcom_snapshot, voltage, rs485=rs485_snapshot, rs485_values=rs485_values,
+            ).fresh_view(time.time())
+        setpoint = rs485_values["max_assignable_current_a"] or rs485_values["rated_current_a"]
+        instant = rs485_values["phase1_instant_current_a"]
+        if instant is not None and not 0 <= instant <= 32:
+            instant = None
+        charging = instant is not None and instant > 0.5
         return WallboxSnapshot(
             connected=True,
-            status=status_label,
+            status="Charging" if charging else "Managed",
             general_status="Managed",
-            mode=mode_label,
-            setpoint_a=setpoint,
+            mode="Modbus",
+            setpoint_a=None if setpoint is None else int(round(setpoint)),
             instant_current_a=instant,
             ev_power_w=instant * voltage if instant is not None else None,
-            ev_connected=ev_connected,
+            ev_connected=None,
             charging=charging,
             raw={
-                "operational_source": operational_source,
+                "operational_source": "rs485_modbus",
                 "kitcom": kitcom_snapshot,
                 "rs485": rs485_snapshot,
                 "rs485_values": rs485_values,
             },
-        )
+        ).fresh_view(time.time())
     return read_operational_wallbox
 
 

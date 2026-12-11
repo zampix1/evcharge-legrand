@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Controllo ricarica · KitCom</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="/static/styles.css?v=public-2" />
+    <link rel="stylesheet" href="/static/styles.css?v=public-4" />
   </head>
   <body class="is-offline">
     <main class="shell">
@@ -63,6 +63,10 @@
           <div class="mini-card metric">
             <span>Potenza</span>
             <strong id="heroPower">-- kW</strong>
+          </div>
+          <div class="mini-card metric">
+            <span>Lettura KitCom</span>
+            <strong id="kitcomAge" class="unavailable">In attesa</strong>
           </div>
         </div>
       </header>
@@ -448,6 +452,6 @@
     </main>
 
     <div class="toast" id="toast" role="status" hidden></div>
-    <script src="/static/app.js?v=public-2"></script>
+    <script src="/static/app.js?v=public-4"></script>
   </body>
 </html>

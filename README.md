@@ -23,7 +23,9 @@ The native driver was developed on a Green'Up installation. Compatibility across
 
 ## Start here
 
-**Upgrading from beta.1 or beta.2?** Update the gateway and [optional HA package](home-assistant/README.md) together, then reload the browser. The [manual API](docs/KITCOM_USB.md#manual-control-and-stop) now requires a fresh manual session. On the dashboard select **Manuale** before Start or Apply. Stop remains accessible independently. Read the [upgrade and recovery instructions](docs/INSTALL.md#5-upgrade-or-roll-back) first.
+**Upgrading to beta.4?** Update the gateway, bundled dashboard and optional [Home Assistant package](home-assistant/README.md) together. Reload the browser. The [USB sample age](docs/KITCOM_USB.md#reading-state) helps distinguish a recent measurement from a lost connection. Station readings expire after 15 seconds.
+
+**Coming from beta.1 or beta.2?** The [manual API](docs/KITCOM_USB.md#manual-control-and-stop) now requires a fresh manual session. On the dashboard select **Manuale** before Start or Apply. Stop remains accessible independently. Read the [upgrade and recovery instructions](docs/INSTALL.md#5-upgrade-or-roll-back) first.
 
 Open [Releases](https://github.com/zampix1/evcharge-legrand/releases) and choose a beta. Download the `evcharge-legrand-v*.zip` asset and its matching `.zip.sha256` file. Follow the [archive verification steps](docs/INSTALL.md#verify-the-download) before installation.
 

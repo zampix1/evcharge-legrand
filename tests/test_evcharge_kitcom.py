@@ -499,6 +499,82 @@ class KitComTests(unittest.TestCase):
         self.assertEqual(second["values"]["cc"], "14")
         self.assertEqual(second["decoded"]["state"]["label"], "charging")
 
+    def test_late_frames_do_not_override_or_replace_dedicated_current_and_state(self):
+        for state, current, expected in (
+            (["State:E CCI:13.6"], ["CC:14"], True),
+            (["State:E"], [], False),
+            ([], ["CC:14"], False),
+            (["State:E"], ["CC:14 CC:16"], False),
+            (["State:E"], ["CC:14.5"], False),
+            (["State:E State:A"], ["CC:14"], False),
+        ):
+            with self.subTest(state=state, current=current):
+                fake = FakeSerial({"State?": state, "CC?": current,
+                                   "CCS?": ["CCS:32 CC:20 State:B"],
+                                   "FM?": ["FM:5 CC:32 State:A CCI:0"]})
+                service = KitComStatusService("COM1", serial_factory=lambda *_: fake)
+                with patch.object(KitComClient, "_read_lines", read_available_fake_lines):
+                    observed = service.current_snapshot()
+                self.assertEqual(observed["ok"], expected)
+                if expected:
+                    self.assertEqual(observed["values"]["state"], "E")
+                    self.assertEqual(observed["values"]["cc"], "14")
+                    self.assertEqual(observed["values"]["cci"], "13.6")
+                else:
+                    self.assertNotIn("cci", observed["values"])
+
+    def test_poll_time_and_diagnostic_expiry_are_checked_after_port_acquisition(self):
+        fake = FakeSerial({"State?": ["State:E"], "CC?": ["CC:12"], "FM?": ["FM:5"]})
+        with patch("time.time", return_value=1000) as clock:
+            def acquire(*args):
+                clock.return_value += 20
+                return fake
+
+            service = KitComStatusService("fake://slow-port", serial_factory=acquire)
+            service._slow_values = {"fm": "1"}
+            service._slow_values_ts = 410
+            with patch.object(KitComClient, "_read_lines", read_available_fake_lines):
+                observed = service.current_snapshot()
+        self.assertTrue(observed["ok"])
+        self.assertEqual(observed["ts"], 1020)
+        self.assertIn("FM?", fake.writes)
+        self.assertEqual(observed["values"]["fm"], "5")
+
+    def test_current_snapshot_accounts_for_elapsed_serial_io_and_clock_rollback(self):
+        for elapsed, valid in ((2, True), (15, True), (15.1, False), (-1, False)):
+            with self.subTest(elapsed=elapsed), patch("time.time", return_value=1000) as clock:
+                fake = FakeSerial({"State?": ["State:E CCI:12"], "CC?": ["CC:14"]})
+                service = KitComStatusService("fake://slow-query", serial_factory=lambda *_: fake)
+
+                def delayed_read(client, handle, timeout_s=None):
+                    if fake.writes[-1] == "CC?":
+                        clock.return_value += elapsed
+                    return read_available_fake_lines(client, handle, timeout_s)
+
+                with patch.object(KitComClient, "_read_lines", delayed_read):
+                    result = service.current_snapshot()
+                self.assertEqual(result["ok"], valid)
+                self.assertEqual(result["read_ok"], valid)
+                if elapsed >= 0:
+                    self.assertAlmostEqual(result["freshness_s"], elapsed)
+                else:
+                    self.assertIsNone(result["freshness_s"])
+                if valid:
+                    self.assertEqual(result["last_successful_read_ts"], 1000)
+                else:
+                    self.assertIsNone(result["last_successful_read_ts"])
+                    self.assertEqual(result["values"], {})
+
+    def test_partial_diagnostic_refresh_does_not_extend_missing_fields(self):
+        fake = FakeSerial({"State?": ["State:E"], "CC?": ["CC:12"], "FM?": ["FM:5"]})
+        service = KitComStatusService("COM1", serial_factory=lambda *_: fake)
+        service._slow_values = {"fm": "1", "error": "old"}
+        service._slow_values_ts = time.time() - 601
+        with patch.object(KitComClient, "_read_lines", read_available_fake_lines):
+            observed = service.current_snapshot()
+        self.assertEqual(observed["values"]["fm"], "5")
+        self.assertNotIn("error", observed["values"])
+
     def test_current_snapshot_requires_fresh_state_and_current(self) -> None:
         for responses in ({"CC?": ["CC:24"]}, {"State?": ["State:B"]},
                           {"State?": ["State:X"], "CC?": ["CC:24"]},
@@ -718,6 +794,8 @@ class KitComTests(unittest.TestCase):
         self.assertTrue(start["ok"])
         self.assertEqual(start["planned_commands"], ["CAUOK"])
         self.assertIn("CAUOK", start_fake.writes)
+        self.assertEqual(start_fake.writes[start_fake.writes.index("CAUOK")+1:], ["State?", "CC?"])
+        self.assertFalse(start["authorization_uncertain"])
         # la scheda conferma l'autorizzazione con CAU:1
         self.assertIn("CAU:1", start["writes"][0]["raw"])
 
@@ -1142,8 +1220,28 @@ class PreparedStartTests(unittest.TestCase):
         result = self.authorize()
         self.assertFalse(result["ok"])
         self.assertIn("contradicts prepared current", result["last_error"])
+        self.assertTrue(result["authorization_uncertain"])
+        self.assertEqual(self.fake.writes[-1], "CAUOK")
         self.assertFalse(self.authorize()["ok"])
         self.assertEqual(self.fake.writes.count("CAUOK"), 1)
+
+    def test_active_readback_must_match_prepared_limit_after_authorization(self):
+        for current, expected in ((["CC:8"], True), (["CC:32"], False), ([], False)):
+            with self.subTest(current=current):
+                self.fake.writes.clear()
+                self.fake.responses.update({"State?": ["State:B"], "CC?": ["CC:32"]})
+                self.assertTrue(self.prepare()["ok"])
+
+                def switch_to_active(client, handle, timeout_s=None):
+                    if self.fake.writes[-1] == "CAUOK":
+                        self.fake.responses.update({"State?": ["State:E"], "CC?": current})
+                    return read_available_fake_lines(client, handle, timeout_s)
+
+                with patch.object(KitComClient, "_read_lines", switch_to_active):
+                    result = self.authorize()
+                self.assertEqual(result["ok"], expected)
+                self.assertEqual(result["authorization_uncertain"], not expected)
+                self.assertEqual(self.fake.writes[-3:], ["CAUOK", "State?", "CC?"])
 
     def test_other_thread_cannot_consume_prepared_target(self) -> None:
         self.assertTrue(self.prepare()["ok"])
@@ -1264,8 +1362,59 @@ class GatewayAdmissionIntegrationTests(unittest.TestCase):
         configure_kitcom_admission(self.service, self.smart)
         self.bind = configure_kitcom_admission
 
+    def test_controller_current_changes_republish_measured_draw_and_block_excess_import(self):
+        from evcharge_gateway import make_wallbox_reader
+
+        class ChargingSerial(FakeSerial):
+            def write(self, data):
+                token = data.decode().strip()
+                if token.startswith("CC:"):
+                    self.responses[token] = [token]
+                    self.responses["CC?"] = [f"{token} CCI:{int(token[3:]) - 1.45:.2f}"]
+                return super().write(data)
+
+        fake = ChargingSerial({"State?": ["State:E"], "CC?": ["CC:17 CCI:15.55"],
+                               "CCS?": ["CCS:32"], "CCEl?": ["CCEl:32"]})
+        service = KitComStatusService("fake://charging", serial_factory=lambda *_: fake)
+        self.bind(service, self.smart)
+
+        def change(amps, command, source, reason):
+            result = service.set_current(amps=amps, command=command, source=source, reason=reason,
+                                         dry_run=False, confirm=KITCOM_CURRENT_WRITE_CONFIRM)
+            return (200 if result["ok"] else 400), result
+
+        self.smart.kitcom_current_sender = change
+        self.smart.config.kitcom_current_command = "CC"
+        self.smart.wallbox_reader = make_wallbox_reader(service, None)
+        meter = self.smart.last_sensor
+        with patch.object(KitComClient, "_read_lines", read_available_fake_lines), \
+                patch("evcharge_smart.save_config"), patch("time.time", return_value=1000) as clock:
+            _, mode = self.smart.handle_post("/api/control/mode", {"mode": "manual", "source": "MANUAL"})
+            def request(amps):
+                return self.smart.handle_post("/api/control/target-current", {
+                    "source": "MANUAL", "manual_session": mode["manual_session"], "amps": amps})
+            for target, previous in ((14, 15.55), (17, 12.55)):
+                clock.return_value += 3
+                meter.ts = time.time()
+                meter.grid_total_w = 800 + previous * 230
+                meter.l1_current_a = 2 + previous
+                meter.l1_power_w = 400 + previous * 230
+                code, result = request(target)
+                self.assertEqual(code, 200, result)
+                status = self.smart.status()
+                self.assertFalse(status["kitcom_stale"])
+                self.assertEqual(status["wallbox"]["setpoint_a"], target)
+                self.assertAlmostEqual(status["wallbox"]["instant_current_a"], target - 1.45)
+            clock.return_value += 3
+            meter.ts = time.time()
+            meter.grid_total_w, meter.l1_power_w, meter.l1_current_a = 6400, 5000, 23
+            self.assertEqual(request(24)[0], 409)
+            self.assertEqual([cmd for cmd in fake.writes if cmd.startswith("CC:")], ["CC:14", "CC:17"])
+            clock.return_value += 16
+            self.assertIsNone(self.smart.status()["wallbox"]["instant_current_a"])
+
     def test_fresh_start_with_projected_headroom_is_admitted(self) -> None:
-        self.assertIsNone(self.service.authorization_admission({"values": {"state": "B", "cc": "16"}}))
+        self.assertIsNone(self.service.authorization_admission({"ts": time.time(), "values": {"state": "B", "cc": "16"}}))
 
     def test_historical_standby_32_prepares_8_then_authorizes_under_real_guard(self) -> None:
         fake = FakeSerial({"State?": ["State:B"], "CC?": ["CC:32"],
@@ -1291,7 +1440,7 @@ class GatewayAdmissionIntegrationTests(unittest.TestCase):
 
     def test_station_cap_raise_with_unchanged_effective_current_allows_stale_grid(self) -> None:
         self.smart.last_sensor.ts = time.time() - 120
-        before = {"values": {"state": "E", "cc": "8", "ccs": "8"}}
+        before = {"ts": time.time(), "values": {"state": "E", "cc": "8", "ccs": "8"}}
         self.assertIsNone(self.service.current_admission(32, "CCS", before))
 
     def test_prepared_target_does_not_bypass_sensor_expiry_before_authorization(self) -> None:
@@ -1316,25 +1465,25 @@ class GatewayAdmissionIntegrationTests(unittest.TestCase):
                 self.assertNotIn("CAUOK", fake.writes)
 
     def test_station_cap_raise_with_effective_32_rejects_projected_overload(self) -> None:
-        before = {"values": {"state": "E", "cc": "32", "ccs": "8"}}
+        before = {"ts": time.time(), "values": {"state": "E", "cc": "32", "ccs": "8"}}
         self.assertIsNotNone(self.service.current_admission(32, "CCS", before))
 
     def test_station_cap_requires_valid_fresh_previous_cap(self) -> None:
         for cap in (None, "nan"):
             with self.subTest(cap=cap):
-                before = {"values": {"state": "E", "cc": "8", "ccs": cap}}
+                before = {"ts": time.time(), "values": {"state": "E", "cc": "8", "ccs": cap}}
                 self.assertIsNotNone(self.service.current_admission(32, "CCS", before))
 
     def test_start_rejects_projected_total_even_when_current_total_is_below_limit(self) -> None:
         self.smart.last_sensor.grid_total_w = 2000
-        error = self.service.authorization_admission({"values": {"state": "B", "cc": "24"}})
+        error = self.service.authorization_admission({"ts": time.time(), "values": {"state": "B", "cc": "24"}})
         self.assertIsNotNone(error)
 
     def test_fresh_hardware_cc_overrides_cached_larger_setpoint(self) -> None:
         self.smart.last_sensor.ts = time.time() - 120
-        error = self.service.current_admission(16, "CC", {"values": {"state": "E", "cc": "8"}})
+        error = self.service.current_admission(16, "CC", {"ts": time.time(), "values": {"state": "E", "cc": "8"}})
         self.assertIsNotNone(error)
-        self.assertIsNone(self.service.current_admission(8, "CC", {"values": {"state": "E", "cc": "16"}}))
+        self.assertIsNone(self.service.current_admission(8, "CC", {"ts": time.time(), "values": {"state": "E", "cc": "16"}}))
 
     def test_only_actual_current_in_fresh_serial_reply_is_credited(self) -> None:
         self.smart.last_sensor.grid_total_w = 3000
@@ -1343,7 +1492,7 @@ class GatewayAdmissionIntegrationTests(unittest.TestCase):
         self.smart.last_command = {"ok": True, "backend": "kitcom_usb", "target_amps": 8,
             "response": {"ok": True, "after": {"values": {"cc": "8"}}}}
         self.smart.last_command_ts = time.time() - 5
-        before = {"values": {"state": "E", "cc": "8"}}
+        before = {"ts": time.time(), "values": {"state": "E", "cc": "8"}}
         self.assertIsNotNone(self.service.current_admission(16, "CC", before))
         before["values"]["cci"] = "8"
         self.assertIsNone(self.service.current_admission(16, "CC", before))
@@ -1351,28 +1500,35 @@ class GatewayAdmissionIntegrationTests(unittest.TestCase):
             before["values"]["cci"] = invalid
             self.assertIsNotNone(self.service.current_admission(16, "CC", before))
 
+    def test_wire_guard_rejects_retimestamped_or_expired_usb_samples(self):
+        for stamp in (None, time.time() - 17, time.time() + 120):
+            with self.subTest(stamp=stamp):
+                before = {"ts": stamp, "values": {"state": "E", "cc": "12", "cci": "11"}}
+                self.assertIsNotNone(self.service.current_admission(16, "CC", before))
+                self.assertIsNotNone(self.service.authorization_admission(before))
+
     def test_future_command_timestamp_cannot_override_actual_cc(self) -> None:
         self.smart.last_sensor.ts = time.time() - 120
         self.smart.last_command = {"ok": True, "backend": "kitcom_usb", "target_amps": 32,
             "response": {"ok": True, "after": {"values": {"cc": "32"}}}}
         self.smart.last_command_ts = time.time() + 300
-        self.assertIsNotNone(self.service.current_admission(16, "CC", {"values": {"state": "C", "cc": "8"}}))
+        self.assertIsNotNone(self.service.current_admission(16, "CC", {"ts": time.time(), "values": {"state": "C", "cc": "8"}}))
 
     def test_start_rejects_missing_current_unknown_state_or_unplugged(self) -> None:
         for values in ({"state": "B"}, {"state": "X", "cc": "8"}, {"state": "A", "cc": "8"}):
             with self.subTest(values=values):
-                self.assertIsNotNone(self.service.authorization_admission({"values": values}))
+                self.assertIsNotNone(self.service.authorization_admission({"ts": time.time(), "values": values}))
 
     def test_disabled_smart_controller_denies_current_and_start(self) -> None:
         self.bind(self.service, None)
-        before = {"values": {"state": "B", "cc": "8"}}
+        before = {"ts": time.time(), "values": {"state": "B", "cc": "8"}}
         self.assertIsNotNone(self.service.current_admission(16, "CC", before))
         self.assertIsNotNone(self.service.authorization_admission(before))
 
     def test_final_wire_callback_sees_stop_after_admission(self) -> None:
         with self.smart.current_actuation(8):
             self.smart._stop_epoch += 1
-            error = self.service.current_admission(8, "CC", {"values": {"state": "B", "cc": "8"}})
+            error = self.service.current_admission(8, "CC", {"ts": time.time(), "values": {"state": "B", "cc": "8"}})
             self.assertEqual(error["safety_state"], "stop_requested")
 
     def test_disabled_smart_controller_cannot_prevent_native_stop(self) -> None:

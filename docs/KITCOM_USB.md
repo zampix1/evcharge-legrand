@@ -20,6 +20,17 @@ Use a protected connection and authenticate all requests as described in [SECURI
 
 Use the compact cached response for routine polling. Avoid simultaneous direct serial queries. Report an active session only when local measurements support that interpretation. State B with a nonzero setpoint and no current is waiting.
 
+Both control status routes read the controller's latest observation without serial I/O. They include these fields in beta.4.
+
+| Field | Interpretation |
+| --- | --- |
+| `kitcom_age_s` | Seconds since the USB poll began after acquiring the serial port, or null if its timestamp is missing or invalid |
+| `kitcom_stale` | True if the USB reading is unavailable, invalid, older than 15 seconds or replaced by an RS485 observation |
+| `rs485_age_s` | Age of the optional RS485 reading in seconds, or null |
+| `authorization_uncertain` | The controller attempted to authorize a start and is still waiting for a confirmed withdrawal after an ambiguous response |
+
+Read `wallbox_operational_source` with these fields. A recent RS485 sample cannot make stale USB data fresh. The health endpoint evaluates only the selected source. Treat a null current as unavailable. Zero indicates a measured zero. A USB setpoint is a limit, even when it matches the last command exactly.
+
 ## Requests that change operation
 
 | POST | JSON fields | Behaviour |
@@ -49,5 +60,7 @@ A rejected configuration or invalid input returns a client error. A rejected gua
 The gateway requires an explicit `CAU:1` for authorization and `CAU:0` for withdrawal. A command echo, unrelated telemetry, a refusal or contradictory values cannot confirm either operation. A current write requires the requested current field and exact amp value. The driver accepts both `CC:8` and `CC:08` for 8 A.
 
 While the station is active, the driver checks the current limit again with a separate query. In standby state B a prepared limit can still read as the previous value until authorization. If the authorization reply also reports a current limit, it must agree with the prepared value.
+
+A missing or contradictory acknowledgement after transmitting an authorization request triggers an immediate withdrawal attempt. This also applies if the station enters an active state and its dedicated current reply fails to confirm the prepared target. The supervisor retries an unconfirmed withdrawal and blocks further starts and increases while it is pending.
 
 Authorization can leave the vehicle waiting. Verify actual current independently after a start, adjustment or stop. A missing confirmation leaves the outcome uncertain, even if the request reached the station.

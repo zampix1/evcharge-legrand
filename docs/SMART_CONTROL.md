@@ -17,6 +17,14 @@ Select **Manuale** before starting or applying a live current from the web dashb
 
 When storage fails, a Stop can reach the station while the pause exists only in memory. Treat a pause warning as unresolved until the pause is saved. The gateway may reload the last saved mode on restart. In monitor mode Stop requests withdrawal without storing a pause.
 
+## Station readings
+
+Monitor mode reads KitCom even without an SDM. During commissioned operation the controller polls the station once per cycle with valid meter data. It counts time spent on serial I/O toward the configured interval, which defaults to 10 seconds. Final command checks still read the station at the write boundary.
+
+A station sample is usable for up to 15 seconds. The controller publishes the post-write observation as soon as the station responds. It discards earlier polls after a write or Stop. An acknowledged limit can bridge a poll in progress for up to 15 seconds and expires on a later write attempt. Subtracting existing vehicle load from projected demand requires actual measurements after the write completes.
+
+Slow diagnostic queries run separately at ten-minute intervals. Optional RS485 diagnostics can be reused for 30 seconds while USB works. A USB failure triggers a fresh RS485 read if one was not already made in the same cycle. The operational age limit applies independently to each source. See [status fields](KITCOM_USB.md#reading-state).
+
 ## Electrical inputs
 
 Only the native SDM path supplies critical measurements in the public runtime. The encrypted ESPHome API must expose these sensor names (matched case-insensitively).
@@ -33,9 +41,13 @@ Use one unambiguous reading for each name. Unit conversion and wiring polarity a
 
 Critical inputs retain their own sample times. A newly published import template, HA heartbeat or inverter value cannot renew a missing phase measurement. The watchdog uses the stricter of the configured timeout and 15 seconds. A separate ESPHome reconnect after stale telemetry is not extra permission to charge.
 
-The age ceiling applies to meter samples. The time to actual load removal also depends on scheduling, serial access, station response and the vehicle. The watchdog captures the triggering sample in memory and requests Stop before submitting its log event. The log writer has a 256-entry queue. If storage stalls or fails, records can be dropped. Full and compact status expose the `log_dropped` counter for this process. Use event timestamps when inspecting the recorded order.
+The watchdog's age ceiling applies to meter samples independently of station freshness. The time to actual load removal also depends on scheduling, serial access, station response and the vehicle. The watchdog captures the triggering sample in memory and requests Stop before submitting its log event. The log writer has a 256-entry queue. If storage stalls or fails, records can be dropped. Full and compact status expose the `log_dropped` counter for this process. Use event timestamps when inspecting the recorded order.
 
 The controller checks site limits, measured load and projected additional draw before starting or increasing current. It checks again at the serial boundary. During a loss of electrical telemetry the controller can request STOP. Recovery needs fresh measurements and stable headroom after the lockout. In Auto a new start is possible when the charging policy also permits it. Manual operation can require a new explicit request. A gateway outage removes this software supervision.
+
+### Why grid import can stay below the target
+
+The target applies to the whole site. While charging, the controller adds the remaining grid margin to the vehicle's measured power, divides by voltage and rounds down to whole amps. It compares that result to the **requested** limit. The vehicle may draw less than that limit. A proposed change smaller than `min_change_delta_a` is ignored to avoid oscillation. The decision then reports `delta_below_threshold`. Check `target_amps_raw`, `automatic_current_ceiling_a` and `ev_draw_credit_fresh` in the full decision details to distinguish this from a constrained increase.
 
 ## Optional data from Home Assistant
 
@@ -43,6 +55,7 @@ Set `HA_URL`, `HA_TOKEN` and `EVCHARGE_HA_ENTITIES` in the root-owned environmen
 
 - `sensors` supports `ev_soc_pct`, `ev_soc_updated_at`, `ev_charging`, `ev_plugged`, `pv_power_w`, `pv_battery_soc_pct`, `pv_battery_power_w` and `pv_inverter_connected`. Use percentages, booleans, W (positive battery discharge), and a timezone-aware ISO timestamp for the vehicle update.
 - `power` supplies optional chart series in W. Keys are `pv_w`, `total_consumption_w`, `wallbox_power_w`, `ev_consumable_w`, `target_power_w`, `grid_import_w`, `grid_export_w`, `battery_charge_w` and `battery_discharge_w`.
+  The live chart accepts HA wallbox power only when reported in the past 30 seconds. Otherwise it checks the latest local measurement again.
 - `energy` maps HA recorder statistics in kWh. Supported keys are `pv_kwh`, `import_kwh`, `export_kwh`, `wallbox_kwh`, `battery_charge_kwh` and `battery_discharge_kwh`.
 
 Each value is a single HA sensor or binary sensor ID. An unreadable or invalid mapping selects monitoring. Without vehicle data there is no SOC boost. Without valid inverter availability and battery SOC, battery assistance is withheld. Signed SDM surplus remains usable. Chart inputs never authorize charging.

@@ -19,6 +19,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from evcharge_kitcom import (
+    KITCOM_DIAGNOSTIC_FIELDS, KITCOM_MAX_AGE_S, KITCOM_SLOW_SNAPSHOT_TTL_S,
+    decode_kitcom_values, kitcom_ev_connected,
+)
+
 
 CONTROL_MODES = {"off", "ha_primary", "raspi_auto", "safe", "manual"}
 COMMAND_SOURCES = {"HA", "RASPI_AUTO", "WEB_UI", "SAFETY", "MANUAL"}
@@ -302,6 +307,41 @@ class WallboxSnapshot:
     ev_connected: bool | None = None
     charging: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_kitcom(cls, snapshot: dict[str, Any], voltage: float, **diagnostics: Any) -> WallboxSnapshot:
+        values = snapshot.get("values") or {}
+        state = str(values.get("state") or "").strip()
+        cc = _number(values.get("cc"))
+        instant = _number(values.get("cci"))
+        if instant is not None and not 0 <= instant <= 32:
+            instant = None
+        return cls(
+            connected=True, status=f"KitComState:{state}" if state else "Managed",
+            general_status="Managed", mode="KitCom", ev_connected=kitcom_ev_connected(state),
+            setpoint_a=int(cc) if cc is not None and cc.is_integer() and 8 <= cc <= 32 else None,
+            instant_current_a=instant, ev_power_w=instant * voltage if instant is not None else None,
+            charging=instant is not None and instant > 0.5,
+            raw={"operational_source": "kitcom_usb", "kitcom": snapshot, **diagnostics},
+        )
+
+    def age(self, now: float, key: str = "kitcom") -> float | None:
+        stamp = _number((self.raw.get(key) or {}).get("ts"))
+        return now - stamp if stamp is not None and 0 < stamp <= now else None
+
+    def fresh_view(self, now: float) -> WallboxSnapshot:
+        key = {"kitcom_usb": "kitcom", "rs485_modbus": "rs485"}.get(self.raw.get("operational_source"))
+        if not key:
+            return self
+        age = self.age(now, key)
+        if age is not None and age <= KITCOM_MAX_AGE_S:
+            return self
+        # The original timestamp remains available for diagnostics. Never
+        # expose expired values as live readings (including in compact).
+        return WallboxSnapshot(raw={"operational_source": "none", key: {
+            "ok": False, "ts": (self.raw.get(key) or {}).get("ts"),
+            "last_error": f"{key} reading missing or expired",
+        }})
 
 
 @dataclass
@@ -1031,6 +1071,8 @@ def sensor_allows_local_fallback(sensor: SensorSnapshot, config: ControlConfig, 
 
 def _kitcom_values_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
     kitcom = raw.get("kitcom") if isinstance(raw.get("kitcom"), dict) else {}
+    if kitcom.get("ok") is False:
+        return {}
     values = kitcom.get("values") if isinstance(kitcom.get("values"), dict) else {}
     return values
 
@@ -1177,6 +1219,9 @@ def compute_decision(
     current_setpoint = control_setpoint or config.min_amps
     grid_total = sensors.grid_total_w
     import_total = sensors.import_total_w
+    if import_total is None and grid_total is not None:
+        # Match the independent supervisor even if only signed SDM power is available.
+        import_total = max(0.0, grid_total)
     export_total = sensors.export_total_w
     sensor_stale = sensors.stale(config, runtime.now)
     ev_grid_boost_active, effective_grid_target_w = effective_grid_policy(config, sensors, mode, runtime.now)
@@ -1719,6 +1764,7 @@ class SmartController:
         self._log_dropped = 0
         self._actuation_lock = threading.RLock()
         self._stop_epoch = 0
+        self._wallbox_revision = 0
         self._actuation_context = threading.local()
         self._last_current_attempt_ts: float | None = None
         self._renewable_probe_backoff_until: float = 0.0
@@ -1763,6 +1809,7 @@ class SmartController:
         self._restart_gate: RestartGate | None = None
         self._last_sensor_publish_mono: float | None = None
         self._supervisor_stop_signature: tuple[str, int] | None = None
+        self._authorization_uncertain = False
         self._supervisor_stop_ok = False
         self._supervisor_attempt_mono = 0.0
         self._supervisor_reason: str | None = None
@@ -1886,15 +1933,21 @@ class SmartController:
             self._stop.wait(1.0)
 
     def _observe_wallbox(self) -> None:
+        # Monitor mode must not require SDM or start the control workers.
         while not self._stop.is_set():
-            try:
+            started_at = time.monotonic()
+            with self._lock:
+                epoch, revision = self._stop_epoch, self._wallbox_revision
                 voltage = self.last_sensor.l1_voltage_v or self.config.voltage_default
+            try:
                 wallbox = self._wallbox_snapshot(self.config, voltage)
             except Exception:
                 wallbox = WallboxSnapshot(connected=False)
             with self._lock:
-                self.last_wallbox = wallbox
-            self._stop.wait(self.config.control_interval_s)
+                if epoch == self._stop_epoch and revision == self._wallbox_revision:
+                    self.last_wallbox = wallbox
+            elapsed = time.monotonic() - started_at
+            self._stop.wait(max(1.0, self.config.control_interval_s - elapsed))
 
     def _supervise_once(self) -> None:
         self._supervisor_last_check_mono = time.monotonic()
@@ -1906,6 +1959,8 @@ class SmartController:
               or sensor.l1_power_w >= config.l1_power_hard_w
               or sensor.l1_current_a >= config.l1_current_hard_a):
             reason = "hard_limit_stop"
+        elif self._authorization_uncertain:
+            reason = "authorization_unconfirmed_stop"
         else:
             self._supervisor_reason = None
             self._supervisor_stop_signature = None
@@ -2074,7 +2129,7 @@ class SmartController:
                 "source": source,
                 "reason": reason,
                 "path": path,
-                "payload": {key: value for key, value in payload.items() if key.lower() not in {"token", "password"}},
+                "payload": {key: value for key, value in payload.items() if key.lower() not in {"token", "password", "manual_session"}},
                 "response": response,
             }
         )
@@ -2131,6 +2186,8 @@ class SmartController:
         if (not start_when_idle and current is not None and int(amps) <= current
                 and (wallbox.charging or self._restart_gate is None)):
             return None
+        if self._authorization_uncertain:
+            return {"ok": False, "error": "authorization unresolved, awaiting confirmed stop"}
         if start_when_idle or (self._restart_gate is not None and not wallbox.charging):
             blocked = self._restart_block(int(amps))
             if blocked is not None:
@@ -2184,6 +2241,7 @@ class SmartController:
         epoch = self._stop_epoch if expected_epoch is None else expected_epoch
         with self._actuation_lock:
             wire_sequence = self._current_wire_sequence
+            revision = self._wallbox_revision
             previous_epoch = getattr(self._actuation_context, "epoch", None)
             previous_wallbox = getattr(self._actuation_context, "wallbox", None)
             self._actuation_context.epoch = epoch
@@ -2201,6 +2259,11 @@ class SmartController:
                 # actually attempted. A rejected request leaves the barrier alone.
                 if self._current_wire_sequence != wire_sequence:
                     self._last_current_attempt_ts = _now()
+                    # A wire attempt can outlive a timeout, stop or mode change.
+                    # Never retain the pre-write CC if no readback replaced it.
+                    with self._lock:
+                        if revision == self._wallbox_revision:
+                            self.invalidate_wallbox()
                 if previous_epoch is None:
                     del self._actuation_context.epoch
                 else:
@@ -2209,7 +2272,8 @@ class SmartController:
 
 
     def apply_current(self, target_amps: int, reason: str, source: str, *, start_when_idle: bool = True,
-                      expected_epoch: int | None = None) -> dict[str, Any]:
+                      expected_epoch: int | None = None,
+                      observation: WallboxSnapshot | None = None) -> dict[str, Any]:
         source = _clean_source(source)
         epoch = self._stop_epoch if expected_epoch is None else expected_epoch
         with self._lock:
@@ -2224,7 +2288,8 @@ class SmartController:
                     "error": f"target amps must be between {config.min_amps} and {config.max_amps}",
                     "target_amps": target_amps,
                 }
-        wallbox = self._wallbox_snapshot(config, self.last_sensor.l1_voltage_v or config.voltage_default)
+        wallbox = (observation.fresh_view(_now()) if observation is not None else
+                   self._wallbox_snapshot(config, self.last_sensor.l1_voltage_v or config.voltage_default))
         with self._lock:
             if not wallbox.connected:
                 return {"ok": False, "backend": "kitcom_usb", "error": "wallbox offline", "target_amps": target_amps}
@@ -2266,6 +2331,11 @@ class SmartController:
             try:
                 with self.current_actuation(target_amps, start_when_idle=start_after_set_current, wallbox=wallbox, expected_epoch=epoch):
                     status, response = sender(target_amps, command, source, reason)
+                    if start_after_set_current:
+                        # Preparation in B can still report the old CC.
+                        self.invalidate_wallbox()
+                    else:
+                        self.publish_current_readback(response, epoch)
                     steps.append({"kind": step_kind, "http_status": status, "response": response})
                     result.update(ok=status < 400 and response.get("ok", False), http_status=status, response=response)
                     if not result["ok"]:
@@ -2333,7 +2403,21 @@ class SmartController:
                 "error": "KitCom authorization sender is not configured",
             })
             return
-        status, response = self.kitcom_authorization_sender(bool(authorized), source, reason)
+        epoch = getattr(self._actuation_context, "epoch", self._stop_epoch)
+        try:
+            status, response = self.kitcom_authorization_sender(bool(authorized), source, reason)
+        finally:
+            # Stop has priority and only checks State. Discard any older poll.
+            self.invalidate_wallbox()
+        if authorized and response.get("authorization_uncertain"):
+            # CAUOK may have reached the station even if its answer was lost
+            # or contradicted the prepared current. The serial lock is released.
+            self._authorization_uncertain = True
+            recovery = self.stop_charging("SAFETY", "authorization_unconfirmed_stop")
+            steps.append({"kind": "revoke_uncertain_start", "ok": recovery["ok"]})
+            raise RuntimeError("start unconfirmed, stop " + ("confirmed" if recovery["ok"] else "pending"))
+        if authorized and status < 400:
+            self.publish_current_readback(response, epoch)
         item = {
             "kind": "kitcom_authorization",
             "label": label,
@@ -2346,9 +2430,48 @@ class SmartController:
             raise RuntimeError(response.get("last_error") or response.get("error") or f"{label} failed")
 
 
+    def invalidate_wallbox(self) -> None:
+        # Never wait for serial or disk operations while publishing state.
+        with self._lock:
+            self._wallbox_revision += 1
+            self.last_wallbox = WallboxSnapshot()
+
+    def publish_current_readback(self, response: dict[str, Any], epoch: int) -> None:
+        """Publish only a checked post-write observation, never the requested amps."""
+        after = response.get("after") or {}
+        with self._lock:
+            if epoch != self._stop_epoch:
+                return
+            previous = self.last_wallbox.raw
+            self.invalidate_wallbox()
+            if response.get("ok") is not True or after.get("ok") is not True:
+                return
+            values = after.get("values") or {}
+            if kitcom_ev_connected(values.get("state")) is None:
+                return
+            sample = dict(after, connected=True, read_ok=True, source="kitcom_usb")
+            # Preserve slow diagnostic fields only. Never copy a previous
+            # current, limit or state into the new observation.
+            old = previous.get("kitcom") or {}
+            diagnostic_ts = _number(old.get("diagnostics_ts"))
+            if diagnostic_ts is not None and 0 <= _now() - diagnostic_ts < KITCOM_SLOW_SNAPSHOT_TTL_S:
+                slow = {k: v for k, v in (old.get("values") or {}).items() if k in KITCOM_DIAGNOSTIC_FIELDS}
+                sample["diagnostics_ts"] = diagnostic_ts
+                sample["values"] = {**slow, **values}
+                # Decode once after merging. A fast readback contains empty
+                # diagnostic defaults that would otherwise hide real errors.
+                sample["decoded"] = decode_kitcom_values(sample["values"])
+            voltage = self.last_sensor.l1_voltage_v or self.config.voltage_default
+            observed = WallboxSnapshot.from_kitcom(sample, voltage, **{
+                key: previous[key] for key in ("rs485", "rs485_values") if key in previous
+            })
+            if observed.setpoint_a is not None:
+                self.last_wallbox = observed.fresh_view(_now())
+
     def _wallbox_snapshot(self, config: ControlConfig, voltage: float) -> WallboxSnapshot:
         if self.wallbox_reader:
-            return self.wallbox_reader(config, voltage)
+            snapshot = self.wallbox_reader(config, voltage)
+            return snapshot.fresh_view(_now())
         return WallboxSnapshot()
 
     def apply_current_without_start(self, target_amps: int, reason: str, source: str) -> dict[str, Any]:
@@ -2375,6 +2498,7 @@ class SmartController:
             if not self.kitcom_authorization_sender:
                 raise RuntimeError("KitCom authorization sender is not configured")
             self._write_kitcom_authorization(False, "charge_authorization_off", source, reason, steps)
+            self._authorization_uncertain = False
             result = {"ok": True, "backend": "kitcom_usb", "stopped_via": "kitcom_caunok", "steps": steps, "reason": reason}
         except Exception as exc:
             result = {"ok": False, "backend": "kitcom_usb", "error": str(exc), "steps": steps, "reason": reason}
@@ -2408,8 +2532,8 @@ class SmartController:
         with self._lock:
             config = self._safety_config()
             sensor = self.last_sensor
-            wallbox = self.last_wallbox
-        with self._lock:
+            kitcom_age = self.last_wallbox.age(now)
+            wallbox = self.last_wallbox.fresh_view(now)
             runtime = self._runtime_locked(now, config, sensor)
             decision = compute_decision(config, sensor, wallbox, runtime)
             cooldown = None
@@ -2424,6 +2548,10 @@ class SmartController:
             raw = wallbox.raw if isinstance(wallbox.raw, dict) else {}
             if self.monitor_only:
                 decision = ControlDecision(reason="monitor_only", safety_state="monitor_only", may_increase=False)
+            visible = asdict(wallbox)
+            for channel in ("kitcom", "rs485"):
+                if isinstance(visible["raw"].get(channel), dict):
+                    visible["raw"][channel]["freshness_s"] = wallbox.age(now, channel)
             return {
                 "ok": True,
                 "mode": config.mode,
@@ -2431,6 +2559,11 @@ class SmartController:
                 "pause_persisted": self._pause_persisted if not self.monitor_only else None,
                 "pause_warning": self._pause_warning if not self.monitor_only else None,
                 "log_dropped": self._log_dropped,
+                "control_enabled": not self.monitor_only,
+                "kitcom_age_s": kitcom_age,
+                "rs485_age_s": self.last_wallbox.age(now, "rs485"),
+                "kitcom_stale": (kitcom_age is None or kitcom_age > KITCOM_MAX_AGE_S
+                                  or raw.get("operational_source") != "kitcom_usb"),
                 "effective_mode": runtime.effective_mode,
                 "owner": self._owner_locked(runtime),
                 "ha_heartbeat_age_s": runtime.ha_heartbeat_age_s,
@@ -2464,7 +2597,7 @@ class SmartController:
                 "esphome_host": os.environ.get(config.esphome_host_env, config.esphome_host) or config.esphome_host,
                 "esphome_port": int(_number(os.environ.get(config.esphome_port_env, "")) or config.esphome_port),
                 "sensors": sensor.as_dict(config),
-                "wallbox": asdict(wallbox),
+                "wallbox": visible,
                 "wallbox_operational": wallbox.connected,
                 "wallbox_operational_source": raw.get("operational_source") or ("local_wallbox" if wallbox.connected else "none"),
                 "target_amps": decision.target_amps,
@@ -2476,6 +2609,7 @@ class SmartController:
                 "restart_lockout": bool(restart_block or (cooldown and cooldown > 0)),
                 "safety_recovery": restart_block,
                 "supervisor_reason": self._supervisor_reason,
+                "authorization_uncertain": self._authorization_uncertain,
                 "safety_sensor_max_age_s": self._safety_config().sensor_stale_s,
                 "workers": {
                     "control": bool(self._thread and self._thread.is_alive()),
@@ -2634,7 +2768,11 @@ class SmartController:
                 "{% set ids = " + json.dumps(entity_ids) + " %}"
                 "{% set ns = namespace(rows=[]) %}"
                 "{% for entity_id in ids %}"
-                "{% set ns.rows = ns.rows + [{'entity_id': entity_id, 'state': states(entity_id)}] %}"
+                "{% set obj = states[entity_id] %}"
+                "{% set reported = as_timestamp(obj.last_reported, none) "
+                "if obj is defined and obj is not none and obj.last_reported is defined else none %}"
+                "{% set ns.rows = ns.rows + [{'entity_id': entity_id, 'state': states(entity_id), "
+                "'reported': reported}] %}"
                 "{% endfor %}{{ ns.rows | to_json }}"
             )
             states = self._ha_api_json("/api/template", timeout=8, payload={"template": template})
@@ -2647,6 +2785,10 @@ class SmartController:
                 for entity_id in candidates:
                     item = by_id.get(entity_id)
                     value = _number(item.get("state")) if isinstance(item, dict) else None
+                    if value is not None and field_name == "wallbox_power_w":
+                        reported = _number(item.get("reported"))
+                        if reported is None or not 0 <= _now() - reported <= 30:
+                            continue
                     if value is not None:
                         values[field_name] = value
                         entities_used[field_name] = entity_id
@@ -2654,6 +2796,10 @@ class SmartController:
         except (HTTPError, URLError, TimeoutError, OSError, RuntimeError, json.JSONDecodeError) as exc:
             ha_error = str(exc)
 
+        # A slow history/template request must not revive an old local sample.
+        if "wallbox_power_w" not in entities_used:
+            wallbox = self.status().get("wallbox") or {}
+            values["wallbox_power_w"] = _number(wallbox.get("ev_power_w"))
         target_amps = _number(control.get("target_amps"))
         if values["target_power_w"] is None and target_amps is not None:
             values["target_power_w"] = target_amps * voltage
@@ -2799,17 +2945,20 @@ class SmartController:
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
+            started_at = time.monotonic()
             try:
                 self._tick()
             except Exception as exc:
                 with self._lock:
                     self._append_control_log({"event": "controller_error", "error": str(exc), "ts": _now()})
-            wait_s = self.config.control_interval_s
-            self._stop.wait(wait_s)
+            # Count serial I/O in the period, without busy retrying a slow port.
+            elapsed = time.monotonic() - started_at
+            self._stop.wait(max(1.0, self.config.control_interval_s - elapsed))
 
     def _tick(self) -> None:
         with self._lock:
             epoch = self._stop_epoch
+            revision = self._wallbox_revision
             config = self._safety_config()
         sampling = self._sensor_thread is not None and self._sensor_thread.is_alive()
         sensor = self.last_sensor if sampling else self._read_sensor_once()
@@ -2819,14 +2968,20 @@ class SmartController:
             wallbox = WallboxSnapshot(connected=False)
         else:
             wallbox = self._wallbox_snapshot(config, sensor.l1_voltage_v or config.voltage_default)
+            with self._lock:
+                if epoch != self._stop_epoch or revision != self._wallbox_revision:
+                    return
             if self._maybe_restore_mode_on_unplug(config, wallbox):
                 with self._lock:
                     config = self._safety_config()
+                    epoch = self._stop_epoch
         now = _now()  # Provider/serial I/O may have consumed the freshness window.
         # A slow serial read must not overwrite a newer independent sample.
         sensor = self.last_sensor
-        self._update_stability(now, config, sensor, wallbox)
         with self._lock:
+            if epoch != self._stop_epoch or revision != self._wallbox_revision:
+                return
+            self._update_stability(now, config, sensor, wallbox)
             self.last_wallbox = wallbox
             runtime = self._runtime_locked(now, config, sensor)
             runtime.control_setpoint_a, runtime.control_setpoint_source = self._control_setpoint_locked(config, wallbox, now)
@@ -2850,14 +3005,19 @@ class SmartController:
             return
         if decision.action in {"set_current", "start", "park_current"} and decision.target_amps is not None:
             self.apply_current(decision.target_amps, decision.reason, decision.source,
-                               start_when_idle=decision.action != "park_current", expected_epoch=epoch)
+                               start_when_idle=decision.action != "park_current", expected_epoch=epoch,
+                               observation=wallbox)
         elif decision.action == "stop":
             self.stop_charging(decision.source, decision.reason)
 
     def _control_setpoint_locked(self, config: ControlConfig, wallbox: WallboxSnapshot, now: float) -> tuple[int | None, str]:
+        wallbox = wallbox.fresh_view(now)
         snapshot_setpoint, snapshot_source = control_setpoint_from_wallbox(config, wallbox)
+        # A previous acknowledged command can bridge a poll in flight, not
+        # fill in a missing CC for minutes or survive a later wire attempt.
         last_command_recent = bool(
-            self.last_command_ts and 0 <= now - self.last_command_ts <= max(300.0, config.control_interval_s * 8.0)
+            self.last_command_ts and 0 <= now - self.last_command_ts <= KITCOM_MAX_AGE_S
+            and self.last_command_ts >= (self._last_current_attempt_ts or 0.0)
         )
         command_setpoint = _kitcom_current_from_last_command(self.last_command) if last_command_recent else None
         raw = wallbox.raw if isinstance(wallbox.raw, dict) else {}

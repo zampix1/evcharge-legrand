@@ -115,6 +115,23 @@ class PublicHomeAssistantTests(unittest.TestCase):
         self.assertNotIn("setpoint_a", session)
         self.assertNotIn("ev_charging", session)
 
+    def test_local_readings_and_manual_start_require_current_telemetry(self):
+        attrs = self.package["rest"][0]["sensor"][0]["json_attributes"]
+        self.assertTrue({"kitcom_age_s", "kitcom_stale", "rs485_age_s"} <= set(attrs))
+        signals = {item["unique_id"]: item for item in self.package["template"][0]["sensor"]}
+        for signal in ("evcharge_session", "evcharge_current", "evcharge_power"):
+            check = signals[signal]["state" if signal == "evcharge_session" else "availability"]
+            self.assertIn("'rs485_age_s' if rs else 'kitcom_age_s'", check)
+            self.assertIn("0 <= age | float(-1) <= 15", check)
+            self.assertIn("'kitcom_stale') is false", check)
+        self.assertIn("Lettura wallbox non aggiornata", signals["evcharge_session"]["state"])
+        self.assertIn("Lettura KitCom", self.ui)
+        self.assertIn("if fresh and w.get('connected')", self.ui)
+        manual = self.package["script"]["evcharge_command"]["sequence"][2]["choose"][0]["sequence"]
+        self.assertIn("'kitcom_stale') is false", manual[0]["if"])
+        self.assertIn("== 'kitcom_usb'", manual[0]["if"])
+        self.assertNotIn("kitcom_stale", str(self.package["script"]["evcharge_stop"]))
+
     def test_manual_target_uses_only_the_newly_confirmed_session(self):
         manual = self.package["script"]["evcharge_command"]["sequence"][2]["choose"][0]["sequence"]
         self.assertEqual(manual[1]["action"], "rest_command.evcharge_mode")

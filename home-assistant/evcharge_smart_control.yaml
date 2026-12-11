@@ -16,6 +16,9 @@ rest:
           - sensor_freshness_s
           - wallbox_operational
           - wallbox_operational_source
+          - kitcom_age_s
+          - kitcom_stale
+          - rs485_age_s
           - wallbox
           - sensors
           - safety_state
@@ -43,10 +46,16 @@ template:
         unique_id: evcharge_session
         availability: "{{ has_value('sensor.evcharge_gateway') }}"
         state: >-
-          {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
+          {% set g = 'sensor.evcharge_gateway' %}
+          {% set rs = state_attr(g, 'wallbox_operational_source') == 'rs485_modbus' %}
+          {% set age = state_attr(g, 'rs485_age_s' if rs else 'kitcom_age_s') %}
+          {% set fresh = is_number(age) and 0 <= age | float(-1) <= 15
+                         and (rs or state_attr(g, 'kitcom_stale') is false) %}
+          {% set w = state_attr(g, 'wallbox') or {} %}
           {% set amps = w.get('instant_current_a') %}
           {% set watts = w.get('ev_power_w') %}
-          {% if not w.get('connected') or not state_attr('sensor.evcharge_gateway', 'wallbox_operational') %}Collegamento assente
+          {% if not fresh %}Lettura wallbox non aggiornata
+          {% elif not w.get('connected') or not state_attr(g, 'wallbox_operational') %}Collegamento assente
           {% elif is_number(amps) and amps | float > 0.5 %}In carica
           {% elif not is_number(amps) and is_number(watts) and watts | float > 150 %}In carica
           {% elif w.get('ev_connected') is false %}Auto scollegata
@@ -59,8 +68,13 @@ template:
         unit_of_measurement: A
         state_class: measurement
         availability: >-
-          {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
-          {{ has_value('sensor.evcharge_gateway') and state_attr('sensor.evcharge_gateway', 'wallbox_operational')
+          {% set g = 'sensor.evcharge_gateway' %}
+          {% set rs = state_attr(g, 'wallbox_operational_source') == 'rs485_modbus' %}
+          {% set age = state_attr(g, 'rs485_age_s' if rs else 'kitcom_age_s') %}
+          {% set fresh = is_number(age) and 0 <= age | float(-1) <= 15
+                         and (rs or state_attr(g, 'kitcom_stale') is false) %}
+          {% set w = state_attr(g, 'wallbox') or {} %}
+          {{ has_value(g) and fresh and state_attr(g, 'wallbox_operational')
              and w.get('connected') and is_number(w.get('instant_current_a')) }}
         state: "{{ (state_attr('sensor.evcharge_gateway', 'wallbox') or {}).get('instant_current_a') }}"
       - name: EVCharge Power
@@ -69,8 +83,13 @@ template:
         unit_of_measurement: W
         state_class: measurement
         availability: >-
-          {% set w = state_attr('sensor.evcharge_gateway', 'wallbox') or {} %}
-          {{ has_value('sensor.evcharge_gateway') and state_attr('sensor.evcharge_gateway', 'wallbox_operational')
+          {% set g = 'sensor.evcharge_gateway' %}
+          {% set rs = state_attr(g, 'wallbox_operational_source') == 'rs485_modbus' %}
+          {% set age = state_attr(g, 'rs485_age_s' if rs else 'kitcom_age_s') %}
+          {% set fresh = is_number(age) and 0 <= age | float(-1) <= 15
+                         and (rs or state_attr(g, 'kitcom_stale') is false) %}
+          {% set w = state_attr(g, 'wallbox') or {} %}
+          {{ has_value(g) and fresh and state_attr(g, 'wallbox_operational')
              and w.get('connected') and is_number(w.get('ev_power_w')) }}
         state: "{{ (state_attr('sensor.evcharge_gateway', 'wallbox') or {}).get('ev_power_w') }}"
       - name: EVCharge Grid
@@ -130,7 +149,7 @@ rest_command:
       Authorization: !secret evcharge_authorization
     content_type: application/json
     payload: '{{ {"amps": amps | int, "source": "MANUAL", "manual_session": manual_session, "reason": "ha_manual"} | to_json }}'
-    timeout: 15
+    timeout: 45
   evcharge_stop:
     url: !secret evcharge_stop_url
     method: post
@@ -214,11 +233,16 @@ script:
           - conditions: "{{ operation in ['auto', 'manual'] }}"
             sequence:
               - if: >-
+                  {% set g = 'sensor.evcharge_gateway' %}
+                  {% set age = state_attr(g, 'kitcom_age_s') %}
                   {{ operation == 'manual' and not
-                     (8 <= amps <= 32 and amps <= state_attr('sensor.evcharge_access', 'max_amps') | int(0)
+                     (has_value(g) and state_attr(g, 'wallbox_operational') is true
+                      and state_attr(g, 'wallbox_operational_source') == 'kitcom_usb'
+                      and state_attr(g, 'kitcom_stale') is false and is_number(age) and 0 <= age | float(-1) <= 15
+                      and 8 <= amps <= 32 and amps <= state_attr('sensor.evcharge_access', 'max_amps') | int(0)
                       and amps >= state_attr('sensor.evcharge_access', 'min_amps') | int(99)) }}
                 then:
-                  - stop: "Controlla corrente e limiti del gateway."
+                  - stop: "Controlla la lettura KitCom, la corrente e i limiti del gateway."
                     error: true
               - action: rest_command.evcharge_mode
                 data:

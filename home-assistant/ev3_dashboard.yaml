@@ -152,7 +152,11 @@ views:
 
           **Attesa residua** · {{ (state_attr(g, 'cooldown_remaining_s') or 0) | round(0) }} s
 
-          **Setpoint wallbox** · {{ w.get('setpoint_a') if w.get('connected') and is_number(w.get('setpoint_a')) else '—' }} A
+          {% set age = state_attr(g, 'kitcom_age_s') %}
+          {% set fresh = state_attr(g, 'kitcom_stale') is false and is_number(age) and 0 <= age | float(-1) <= 15 %}
+          **Lettura KitCom** · {{ 'valida' if fresh else 'non aggiornata' }}{% if is_number(age) and age | float(-1) >= 0 %} · {{ age | float | round(1) }} s{% endif %}
+
+          **Setpoint wallbox** · {{ w.get('setpoint_a') if fresh and w.get('connected') and is_number(w.get('setpoint_a')) else '—' }} A
 
           **Letture** · {{ state_attr(g, 'sensor_source') }} / {{ state_attr(g, 'sensor_provider_status') }}
 

@@ -1,5 +1,17 @@
 # Release notes
 
+## v0.1.0-beta.4 · 2026-12-12
+
+The gateway now refreshes KitCom on each eligible cycle and publishes the station's readback immediately after a current change. A late poll can no longer replace the new reading or revive the previous session after Stop.
+
+- The dashboard shows the age of the USB reading. Operational samples expire after 15 seconds. Missing current stays unknown, and a measured zero stays zero. Slow diagnostic fields have a separate cache.
+- KitCom state and current limit must come from their dedicated replies. If an attempted start leaves authorization uncertain, the controller requests Stop and retries until withdrawal is confirmed.
+- Monitor mode still reads the station without a site meter and keeps automatic operation disabled. The commissioned controller retains its separate electrical watchdog.
+
+Upgrade the gateway, bundled dashboard and optional [Home Assistant package](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.4/home-assistant/README.md) together, then reload the browser. The [status fields](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.4/docs/KITCOM_USB.md#reading-state) are additive. Clients should handle missing readings and check freshness before showing live values.
+
+Tests use simulated devices, authenticated loopback requests and a Linux pseudo-terminal. Timing on physical equipment and live Home Assistant integration remain open for field testing.
+
 ## v0.1.0-beta.3 · 2026-12-11
 
 This beta fixes a race where a delayed manual request could authorize charging after Stop. It also removes synchronous log writes from the watchdog and tightens KitCom reply checks.

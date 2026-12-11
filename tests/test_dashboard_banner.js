@@ -12,7 +12,7 @@ vm.runInContext(source.slice(0, end), context);
 const banner = context.heroBannerPresentation;
 assert.equal(typeof banner, "function");
 const base = () => ({
-  ok: true, mode: "raspi_auto", safety_state: "ok", wallbox_operational: true,
+  ok: true, kitcom_age_s: 1.5, kitcom_stale: false, mode: "raspi_auto", safety_state: "ok", wallbox_operational: true,
   target_reason: "delta_below_threshold", control_config: {grid_charge_enabled: true},
   sensors: {ev_plugged: null, ev_charging: true, ev_soc_pct: 70},
   wallbox: {connected: true, ev_connected: true, charging: true,
@@ -155,7 +155,7 @@ test("power proves draw only when current is missing, above the standby threshol
 test("RS485 fallback and invalid KitCom snapshots cannot reuse cached native state", () => {
   for (const invalid of ["rs485", "ok", "read_ok"]) {
     const data = withKitcom("E");
-    if (invalid === "rs485") data.wallbox_operational_source = "rs485_modbus";
+    if (invalid === "rs485") Object.assign(data, {wallbox_operational_source: "rs485_modbus", rs485_age_s: 2});
     else data.wallbox.raw.kitcom[invalid] = false;
     assert.equal(banner(data).headText, "Auto collegata · in attesa");
     assert.equal(context.wallboxChargePresentation(data).sessionLabel, "Auto collegata · in attesa");
@@ -280,6 +280,73 @@ test("watts remain available without inventing amperage, including during monito
   context.updateOperationalSummary(data);
   assert.equal(nodes.get("opsPower").textContent, "-- kW");
 });
+test("stale or absent KitCom age clears charging, measurements and previous setpoints", () => {
+  const data = withKitcom("E", 16);
+  data.wallbox.setpoint_a = 20;
+  data.wallbox.raw.kitcom.values.cc = 20;
+  context.updateOperationalWallbox(data);
+  assert.match(nodes.get("kitcomAge").textContent, /Valida .*1.5 s/);
+  for (const meta of [{kitcom_age_s:32.7,kitcom_stale:true}, {kitcom_age_s:null}, {kitcom_age_s:-1}, {kitcom_stale:undefined}]) {
+    const status = {...data, ...meta};
+    const view = context.wallboxChargePresentation(status);
+    assert.equal(view.charging, false);
+    assert.equal(view.plugged, null);
+    assert.equal(view.instant, null);
+    assert.equal(view.powerW, null);
+    context.updateOperationalSummary(status);
+    context.updateOperationalWallbox(status);
+    assert.equal(context.document.body.classList.contains("is-charging"), false);
+    assert.equal(nodes.get("opsEffectiveLimit").textContent, "-- A");
+    assert.equal(nodes.get("heroSetpoint").textContent, "--");
+    assert.doesNotMatch(banner(status).headText, /In carica|non collegata/i);
+    assert.match(nodes.get("kitcomAge").textContent, meta.kitcom_stale ? /Scaduta .*32.7 s/ : /Non disponibile/);
+  }
+  data.kitcom_age_s = 0;
+  context.updateOperationalWallbox(data);
+  assert.match(nodes.get("kitcomAge").textContent, /Valida .*0.0 s/);
+  assert.equal(context.document.body.classList.contains("is-charging"), true);
+});
+test("RS485 fallback has its own age and cannot provide a KitCom pilot limit", () => {
+  const data = withKitcom("E", 14);
+  Object.assign(data, {wallbox_operational_source:"rs485_modbus", kitcom_stale:true,
+    kitcom_age_s:31, rs485_age_s:2});
+  data.wallbox.setpoint_a = 32;
+  context.updateOperationalWallbox(data);
+  assert.equal(nodes.get("heroSetpoint").textContent, "-- A");
+  assert.equal(nodes.get("heroCurrent").textContent, "14.0 A");
+  for (const age of [null, 16, -1]) {
+    data.rs485_age_s = age;
+    const view = context.wallboxChargePresentation(data);
+    assert.equal(view.charging, false);
+    assert.equal(view.instant, null);
+  }
+});
+test("confirmed fresh CC wins over all previous command echoes", () => {
+  const data = withKitcom("E", 12.55);
+  data.wallbox.raw.kitcom.values.cc = 14;
+  data.last_command = {ok: true, target_amps: 24, response: {
+    before:{values:{cc:12}}, after:{values:{cc:17}}, writes:[{values:{cc:24}}]}};
+  data.last_command_age_s = 16;
+  assert.equal(context.kitcomValuesFromControl(data).cc, 14);
+  assert.equal(context.requestedLimitFromControl(data), null);
+  data.kitcom_stale = true;
+  assert.equal(context.kitcomValuesFromControl(data).cc, undefined);
+});
+test("unplugged cable and missing measurements remain distinct from a measured zero", () => {
+  const data = withKitcom("A", 0);
+  context.updateOperationalWallbox(data);
+  assert.equal(nodes.get("instantCurrent").textContent, "0.0");
+  assert.doesNotMatch(banner(data).headText, /misura assente/);
+  data.wallbox.instant_current_a = null;
+  data.wallbox.ev_power_w = null;
+  context.updateOperationalWallbox(data);
+  assert.equal(nodes.get("instantCurrent").textContent, "--");
+  assert.equal(nodes.get("heroPower").textContent, "-- kW");
+  assert.equal(context.wallboxChargePresentation(data).plugged, false);
+  assert.match(banner(data).headText, /Auto non collegata .*misura assente/);
+  data.mode = "safe";
+  assert.match(banner(data).headText, /arresto da verificare/);
+});
 test("gateway error removes an earlier charging animation and session label", () => {
   for (const data of [null, {ok: false, error: "timeout"}]) {
     context.updateOperationalWallbox(withKitcom("E", 16));
@@ -310,11 +377,17 @@ test("station R and a diagnostic word are visible even when the serial error lab
   const data = withKitcom("R");
   data.wallbox.raw.kitcom.ok = false;
   data.wallbox.raw.rs485 = {ok: true};
+  data.rs485_age_s = 1;
+  data.kitcom_stale = true;
   data.wallbox.raw.rs485_values = {error_word: 32};
   data.safety_state = "monitor_only";
   assert.equal(banner(data).cls, "bad");
   assert.match(banner(data).headText, /KitCom R .*RS485 0x0020/);
   data.wallbox.raw.rs485.ok = false;
   assert.doesNotMatch(banner(data).headText, /0x0020/);
+  data.wallbox.raw.rs485.ok = true;
+  data.kitcom_age_s = 35;
+  data.rs485_age_s = 21;
+  assert.doesNotMatch(banner(data).headText, /KitCom R|0x0020/);
 });
 console.log(`${passed} dashboard banner tests passed`);

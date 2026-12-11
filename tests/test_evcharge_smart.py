@@ -835,7 +835,7 @@ class SmartDecisionTests(unittest.TestCase):
                     charging=False,
                     instant_current_a=0.0,
                     ev_power_w=0.0,
-                    raw={"operational_source": "kitcom_usb"},
+                    raw={"operational_source": "kitcom_usb", "kitcom": {"ts": time.time(), "ok": True}},
                 ),
                 provider_chain=ProviderChain([FixedProvider("esphome", sensors(source="esphome", grid_total_w=-100, export_total_w=100))]),
             )
@@ -872,7 +872,7 @@ class SmartDecisionTests(unittest.TestCase):
                     ev_power_w=0.0,
                     ev_connected=True,
                     charging=False,
-                    raw={"operational_source": "kitcom_usb"},
+                    raw={"operational_source": "kitcom_usb", "kitcom": {"ts": time.time(), "ok": True}},
                 ),
                 provider_chain=ProviderChain([FixedProvider("esphome", sensors(source="esphome"))]),
             )
@@ -917,7 +917,7 @@ class SmartDecisionTests(unittest.TestCase):
                     ev_power_w=0.0,
                     charging=False,
                     ev_connected=True,
-                    raw={"operational_source": "kitcom_usb"},
+                    raw={"operational_source": "kitcom_usb", "kitcom": {"ts": time.time(), "ok": True}},
                 ),
                 provider_chain=ProviderChain([FixedProvider("esphome", sensors(source="esphome"))]),
             )
@@ -956,7 +956,7 @@ class SmartDecisionTests(unittest.TestCase):
                     ev_power_w=0.0,
                     charging=False,
                     ev_connected=True,
-                    raw={"operational_source": "kitcom_usb"},
+                    raw={"operational_source": "kitcom_usb", "kitcom": {"ts": time.time(), "ok": True}},
                 ),
                 provider_chain=ProviderChain([FixedProvider("esphome", sensors(source="esphome"))]),
             )
@@ -994,7 +994,7 @@ class SmartDecisionTests(unittest.TestCase):
                     ev_power_w=0.0,
                     charging=False,
                     ev_connected=True,
-                    raw={"operational_source": "kitcom_usb"},
+                    raw={"operational_source": "kitcom_usb", "kitcom": {"ts": time.time(), "ok": True}},
                 ),
                 provider_chain=ProviderChain([FixedProvider("esphome", sensors(source="esphome"))]),
             )
@@ -1030,7 +1030,8 @@ class SmartDecisionTests(unittest.TestCase):
                     ev_connected=True,
                     raw={
                         "operational_source": "rs485_modbus",
-                        "kitcom": {"ts": time.time()},
+                        "kitcom": {"ts": time.time(), "ok": False, "values": {"cc": "32"}},
+                        "rs485": {"ts": time.time(), "ok": True},
                         "rs485_values": {"rated_current_a": 20.0, "max_assignable_current_a": 20.0},
                     },
                 ),
@@ -1066,7 +1067,7 @@ class SmartDecisionTests(unittest.TestCase):
 
     def test_kitcom_auto_prefers_newer_command_over_cached_snapshot(self):
         kitcom_calls = []
-        old_snapshot_ts = time.time() - 30.0
+        old_snapshot_ts = time.time() - 5.0
 
         with TemporaryDirectory() as tmp:
             controller = SmartController(
@@ -1794,7 +1795,10 @@ class SafetyActuationTests(unittest.TestCase):
             controller.stop_charging("SAFETY", "concurrent_stop")
             error = controller.validate_current_admission(16)
             self.assertEqual(error["safety_state"], "stop_requested")
-        self.assertIsNone(controller.validate_current_admission(16))
+        # Stop revoked the cached observation. It must also have released
+        # the previous write context, leaving the restart gate in control.
+        self.assertIsNone(getattr(controller._actuation_context, "epoch", None))
+        self.assertEqual(controller.validate_current_admission(16)["safety_state"], "recovery")
 
     def test_cap_admission_deferred_to_wire_still_enforces_freshness_and_stop_epoch(self):
         controller = self.controller()
@@ -1810,6 +1814,9 @@ class SafetyActuationTests(unittest.TestCase):
     def test_stale_reduction_and_stop_remain_available(self):
         controller = self.controller()
         self.clock[0] = 1020
+        # Only the grid sample expired. A fresh station limit still proves
+        # this is a reduction, even with no usable SDM reading.
+        self.box.raw["kitcom"]["ts"] = self.clock[0]
         self.assertTrue(controller.apply_current_without_start(8, "safety", "SAFETY")["ok"])
         self.assertTrue(controller.stop_charging("SAFETY", "safety")["ok"])
         self.assertEqual(self.calls, [("current", 8), ("authorization", False)])
@@ -1937,7 +1944,12 @@ class SafetyActuationTests(unittest.TestCase):
         self.assertEqual(controller.validate_current_admission(16)["safety_state"], "projected_hard_limit")
         self.clock[0] = 1004
         controller.last_sensor.ts = 1004
+        # A fresh SDM report alone must not grant credit for the previous
+        # draw. The attempted write invalidated the previous observation.
+        self.assertFalse(controller.last_wallbox.connected)
+        self.assertEqual(controller.validate_current_admission(16)["safety_state"], "projected_hard_limit")
         self.box.raw["kitcom"]["ts"] = 1004
+        controller.last_wallbox = controller._wallbox_snapshot(controller.config, 230)
         self.assertIsNone(controller.validate_current_admission(16))
 
     def test_fresh_actual_cc_overrides_failed_or_future_command_target(self):
@@ -1949,6 +1961,24 @@ class SafetyActuationTests(unittest.TestCase):
                                        "response": {"after": {"values": {"cc": "32"}}}}
             controller.last_command_ts = 1100
             self.assertEqual(controller.validate_current_admission(16, wallbox=self.box)["safety_state"], "sensor_stale")
+
+    def test_previous_cc_cannot_outlive_its_freshness_or_a_subsequent_attempt(self):
+        controller = self.controller()
+        controller.last_command = {"ok": True, "backend": "kitcom_usb",
+                                   "response": {"after": {"values": {"cc": "24"}}}}
+        controller.last_command_ts = 1000
+        self.box.raw["kitcom"]["ts"] = 999
+        def read():
+            return controller._control_setpoint_locked(controller.config, self.box, self.clock[0])[0]
+
+        self.assertEqual(read(), 24)
+        self.clock[0] = 1001
+        controller.note_current_wire_attempt()
+        self.box = WallboxSnapshot()
+        self.assertIsNone(read())  # newer write attempt supersedes the last command
+        controller.last_command_ts = 1002
+        self.clock[0] = 1018
+        self.assertIsNone(read())  # even the newer acknowledged command has expired
 
     def test_failed_attempt_or_station_cap_cannot_raise_hard_reduction_base(self):
         controller = self.controller()
@@ -3615,7 +3645,7 @@ class NativeTransportAndSolarFetchTests(unittest.TestCase):
                 {"entity_id": "sensor.pv_total_power", "state": "unavailable"},
                 {"entity_id": "sensor.inverter_pv_power", "state": "1250"},
                 {"entity_id": "sensor.evcharge_total_consumption", "state": "3300"},
-                {"entity_id": "sensor.evcharge_wallbox_power", "state": "2550"},
+                {"entity_id": "sensor.evcharge_wallbox_power", "state": "2550", "reported": time.time()},
             ])
             result = controller.solar_follow_snapshot()
         call = controller._ha_api_json.call_args
@@ -3631,6 +3661,24 @@ class NativeTransportAndSolarFetchTests(unittest.TestCase):
         self.assertEqual(result["values"]["battery_charge_w"], 900)
         self.assertEqual(result["values"]["grid_import_w"], 600)
         self.assertEqual(result["values"]["target_power_w"], 2760)
+
+    def test_stale_wallbox_power_cannot_survive_a_slow_solar_template(self):
+        with TemporaryDirectory() as tmp, patch("evcharge_smart._now", return_value=2000):
+            controller = SmartController(Path(tmp) / "config.yaml")
+            for stamp in (None, 1969, 2001):
+                for actual in (None, 0, 1720):
+                    with self.subTest(stamp=stamp, actual=actual):
+                        controller.status = Mock(side_effect=[
+                            {"wallbox": {"ev_power_w": 3200, "instant_current_a": 14}},
+                            {"wallbox": {"ev_power_w": actual}},
+                        ])
+                        controller._ha_api_json = Mock(return_value=[{
+                            "entity_id": "sensor.evcharge_wallbox_power",
+                            "reported": stamp, "state": "5100",
+                        }])
+                        result = controller.solar_follow_snapshot()
+                        self.assertEqual(result["values"]["wallbox_power_w"], actual)
+                        self.assertNotIn("wallbox_power_w", result["entities"])
 
     def test_template_failure_preserves_control_only_solar_snapshot(self):
         with TemporaryDirectory() as tmp:

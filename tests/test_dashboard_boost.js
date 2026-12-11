@@ -82,6 +82,7 @@ async function test(name, fn) {await fn(); passed++; console.log("PASS " + name)
     slider.value = "13";
     assert.throws(() => d.context.manualTargetAmps(), /fuori intervallo/);
     slider.value = "11";
+    vm.runInContext("state.wallboxOperational = true; state.kitcomFresh = true", d.context);
     d.context.syncManualSession({mode: "manual", manual_session: "example-session"});
     await d.context.applyCurrent();
     await d.context.startWallbox();
@@ -98,7 +99,7 @@ async function test(name, fn) {await fn(); passed++; console.log("PASS " + name)
     const d = dashboard();
     const manual = {mode: "manual", manual_session: "session-a"};
     d.nodes.get("currentSlider").value = "10";
-    vm.runInContext("state.wallboxOperational = true", d.context);
+    vm.runInContext("state.wallboxOperational = true; state.kitcomFresh = true", d.context);
     for (const status of [null, {mode:"safe"}, {mode:"manual"}, {...manual,mode:"raspi_auto"}, {...manual,safety_state:"monitor_only"}]) {
       d.context.syncManualSession(status);
       d.context.applyButtonState();
@@ -124,6 +125,14 @@ async function test(name, fn) {await fn(); passed++; console.log("PASS " + name)
     d.context.syncManualSession({...manual,manual_session:"session-b"});
     await d.context.applyCurrent();
     assert.equal(JSON.parse(d.calls[3].options.body).manual_session, "session-b");
+    d.context.updateKitcomFreshness({kitcom_age_s:30, kitcom_stale:true});
+    d.context.applyButtonState();
+    for (const id of ["startBtn", "applyCurrentBtn"]) assert.equal(d.nodes.get(id).disabled, true);
+    for (const send of [d.context.applyCurrent, d.context.startWallbox]) assert.throws(() => send(), /KitCom/);
+    assert.equal(d.calls.length, 4);
+    await d.nodes.get("stopBtn").emit("click");
+    assert.equal(d.calls[4].url, "/api/control/stop");
+    assert.equal(vm.runInContext("state.manualSession", d.context), null);
   });
   await test("Stop warning remains visible during refresh, browser reload and outage until saved", async () => {
     const memory = new Map();
@@ -167,6 +176,36 @@ async function test(name, fn) {await fn(); passed++; console.log("PASS " + name)
     assert.equal(d.calls[0].url, "/api/control/stop");
     done(); await pending;
     assert.match(d.nodes.get("lastCommand").textContent, /Stop/);
+  });
+  await test("a timed-out write cannot be confirmed by an expired or incomplete readback", async () => {
+    const d = dashboard();
+    const response = {ok:true,read_ok:true,freshness_s:1,values:{cc:"14"}};
+    for (const [extra, expected] of [[{},true], [{freshness_s:null},false], [{freshness_s:16},false],
+      [{kitcom_stale:true},false], [{read_ok:false},false], [{ok:false},false], [{values:{cc:"12"}},false]]) {
+      d.context.fetch = async url => {
+        assert.equal(url, "/api/kitcom/current/snapshot");
+        return {ok:true, json:async () => ({...response,...extra})};
+      };
+      assert.equal(await d.context.confirmCommandReadback({kind:"current",fields:{amps:14}}), expected);
+    }
+  });
+  await test("a delayed manual response or timeout cannot supersede Stop", async () => {
+    for (const timeout of [false, true]) {
+      const d = dashboard();
+      let resolve, reject;
+      d.context.fetch = async (url) => {
+        if (url === "/api/control/stop") return {ok:true, json:async () => ({ok:true, pause_persisted:true})};
+        return new Promise((ok, fail) => {resolve = ok; reject = fail;});
+      };
+      const manual = d.nodes.get("smartManualBtn").emit("click");
+      await d.nodes.get("stopBtn").emit("click");
+      if (timeout) reject(new Error("timeout"));
+      else resolve({ok:true, json:async () => ({ok:true, mode:"manual", manual_session:"old-session"})});
+      await manual;
+      assert.equal(vm.runInContext("state.manualSession", d.context), null);
+      assert.match(d.nodes.get("lastCommand").textContent, /Stop/);
+      assert.equal(d.nodes.get("startBtn").disabled, true);
+    }
   });
   await test("missing sensor data stays unknown, and unavailable thresholds cannot be applied", () => {
     const d = dashboard();

@@ -273,7 +273,7 @@ h3 {
 .status-strip {
   grid-area: strip;
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   gap: 9px;
 }
 
@@ -319,6 +319,17 @@ h3 {
 .ops-card.metric-big strong {
   color: var(--green);
   text-shadow: 0 0 15px rgba(141, 255, 114, 0.2);
+}
+
+#kitcomAge,
+#heroSession {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#kitcomAge.unavailable {
+  color: var(--amber);
+  text-shadow: none;
 }
 
 .pause-warning {
@@ -1074,7 +1085,6 @@ th {
   .access-card { padding: 12px; gap: 10px; }
   .access-card svg { flex-basis: 48px; width: 48px; }
   .status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .status-strip .mini-card:last-child { grid-column: 1 / -1; }
   .mini-card { min-height: 0; gap: 3px; padding: 8px; }
 
   .readout-pair,

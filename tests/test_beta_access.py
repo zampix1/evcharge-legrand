@@ -218,6 +218,201 @@ class GatewayHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("/api/kitcom/modbus/config", {})[0], 404)
         self.kitcom.set_current.assert_not_called()
 
+    @staticmethod
+    def feedback(cc, cci, stamp=None):
+        values = {"cc": str(cc), "state": "E"}
+        if cci is not None:
+            values["cci"] = str(cci)
+        stamp = time.time() if stamp is None else stamp
+        return {"ok": True, "after": {"ok": True, "ts": stamp, "values": values}}
+
+    def set_active(self):
+        self.smart.config.max_amps = 20
+        self.smart.config.kitcom_current_command = "CC"
+        self.smart.config.l1_current_hard_a = 28
+        self.smart.config.l1_power_hard_w = 6200
+        self.smart.last_sensor = SensorSnapshot(ok=True, source="esphome", ts=time.time(),
+            grid_total_w=5200, l1_voltage_v=224, l1_current_a=16, l1_power_w=3600)
+        self.smart.last_wallbox = WallboxSnapshot.from_kitcom(self.feedback(17, 14.7)["after"], 224)
+
+    def test_manual_current_publishes_actual_response_in_both_payloads_without_serial_poll(self):
+        self.set_active()
+        self.serve(True)
+        code, reply = self.request("/api/control/mode", {"mode": "manual", "source": "WEB_UI"})
+        self.assertEqual(code, 200)
+        selection = json.loads(reply)
+        self.kitcom.set_current.return_value = self.feedback(14, 12.55)
+        payload = dict(command="CC", amps=14, apply=True, confirm="KITCOM_CURRENT_WRITE",
+                       manual_session=selection["manual_session"])
+        self.assertEqual(self.request("/api/kitcom/current/set", payload)[0], 200)
+        for endpoint in ("/api/control/status", "/api/control/status/compact"):
+            code, reply = self.request(endpoint)
+            self.assertEqual(code, 200)
+            status = json.loads(reply)
+            self.assertFalse(status["kitcom_stale"])
+            self.assertGreaterEqual(status["kitcom_age_s"], 0)
+            self.assertLessEqual(status["kitcom_age_s"], 15)
+            self.assertEqual(status["wallbox"]["setpoint_a"], 14)
+            self.assertEqual(status["wallbox"]["instant_current_a"], 12.55)
+            self.assertEqual(status["wallbox"]["ev_power_w"], 12.55 * 224)
+            reading = status["kitcom"] if endpoint.endswith("/compact") else status["wallbox"]["raw"]["kitcom"]
+            self.assertEqual(reading["freshness_s"], status["kitcom_age_s"])
+            self.assertEqual(reading["values"]["cc"], "14")
+        self.assertTrue(json.loads(self.request("/health")[1])["wallbox_state_fresh"])
+        self.kitcom.current_snapshot.assert_not_called()
+        self.stop_sender.assert_not_called()
+
+    def test_readback_preserves_unexpired_diagnostics_without_extending_them(self):
+        self.set_active()
+        previous = self.smart.last_wallbox.raw["kitcom"]
+        previous["diagnostics_ts"] = 1000
+        previous["values"].update(fm="5", error="42", modbus_addr="1", ccs="20")
+        with patch("evcharge_smart._now", return_value=1599) as now:
+            update = self.feedback(14, None, 1599)
+            update["after"]["decoded"] = {"error": {"raw": None}}
+            self.smart.publish_current_readback(update, self.smart._stop_epoch)
+            raw = self.smart.last_wallbox.raw["kitcom"]
+            self.assertEqual(raw["diagnostics_ts"], 1000)
+            self.assertEqual(raw["decoded"]["error"]["raw"], "42")
+            self.assertEqual(raw["decoded"]["modbus"]["address"], 1)
+            self.assertEqual(raw["values"]["cc"], "14")
+            self.assertNotIn("ccs", raw["values"])
+            self.assertNotIn("cci", raw["values"])
+            now.return_value = 1600
+            self.smart.publish_current_readback(self.feedback(15, 13.7, 1600), self.smart._stop_epoch)
+            self.assertNotIn("error", self.smart.last_wallbox.raw["kitcom"]["values"])
+
+    def test_immediate_readback_does_not_invent_current_or_accept_old_values(self):
+        for result in ({"ok": False}, {"ok": True}, self.feedback(14, 13, time.time() - 60),
+                       self.feedback(14, None), self.feedback(14, float("nan"))):
+            with self.subTest(result=result):
+                self.set_active()
+                self.smart.publish_current_readback(result, self.smart._stop_epoch)
+                view = self.smart.status()["wallbox"]
+                self.assertIsNone(view["instant_current_a"])
+                self.assertIsNone(view["ev_power_w"])
+                self.assertFalse(view["charging"])
+        self.smart.publish_current_readback(self.feedback(14, 0), self.smart._stop_epoch)
+        self.assertEqual(self.smart.status()["wallbox"]["instant_current_a"], 0)
+
+    def test_expired_cached_observation_cannot_drive_ui_or_charge_decision(self):
+        self.set_active()
+        self.serve(True)
+        self.smart.config.mode = "raspi_auto"
+        stamp = self.smart.last_wallbox.raw["kitcom"]["ts"]
+        with patch("evcharge_smart._now", return_value=stamp + 16):
+            self.smart.last_sensor.ts = stamp + 16
+            status = self.smart.status()
+            self.assertTrue(status["kitcom_stale"])
+            self.assertEqual(status["kitcom_age_s"], 16)
+            self.assertIsNone(status["wallbox"]["setpoint_a"])
+            self.assertFalse(status["wallbox_operational"])
+            self.assertEqual(status["decision"]["action"], "noop")
+            self.smart.last_sensor.grid_total_w = 6800
+            self.assertEqual(self.smart.status()["decision"]["action"], "stop")
+            compact = json.loads(self.request("/api/control/status/compact")[1])
+            self.assertTrue(compact["kitcom_stale"])
+            self.assertIsNone(compact["kitcom"]["values"].get("cc"))
+            self.assertFalse(json.loads(self.request("/health")[1])["wallbox_state_fresh"])
+
+    def test_wallbox_poll_started_before_write_cannot_cover_new_feedback(self):
+        self.set_active()
+        self.smart.config.mode = "manual"
+        self.smart._sensor_thread = Mock()
+
+        def slow_poll(*args):
+            old = self.smart.last_wallbox
+            self.smart.publish_current_readback(self.feedback(14, 12.55), self.smart._stop_epoch)
+            return old
+
+        self.smart.wallbox_reader = slow_poll
+        self.smart._tick()
+        self.assertEqual(self.smart.last_wallbox.setpoint_a, 14)
+        self.assertEqual(self.smart.last_wallbox.instant_current_a, 12.55)
+
+    def test_stop_cannot_be_undone_by_late_post_write_telemetry(self):
+        self.set_active()
+        old_epoch = self.smart._stop_epoch
+        self.serve(True)
+        self.assertEqual(self.request("/api/control/stop", {})[0], 200)
+        self.smart.publish_current_readback(self.feedback(18, 15), old_epoch)
+        view = self.smart.status()
+        self.assertTrue(view["kitcom_stale"])
+        self.assertFalse(view["wallbox"]["charging"])
+        self.assertEqual(view["mode"], "safe")
+
+    def test_uncertain_start_is_revoked_and_retried_without_waiting_for_a_meter_fault(self):
+        self.set_active()
+        self.smart.config.mode = "raspi_auto"
+        self.smart.last_sensor.grid_total_w = 100
+        self.smart.last_sensor.l1_current_a = 1
+        self.smart.last_sensor.l1_power_w = 150
+        self.smart.wallbox_reader = Mock(return_value=WallboxSnapshot(
+            connected=True, ev_connected=True, status="KitComState:B", setpoint_a=12))
+        self.smart.kitcom_current_sender = Mock(return_value=(200, {"ok": True}))
+        self.stop_sender.side_effect = [(400, {"ok": False, "authorization_uncertain": True}),
+                                        (400, {"ok": False}), (200, {"ok": True})]
+        result = self.smart.apply_current(12, "start", "RASPI_AUTO")
+        self.assertFalse(result["ok"])
+        self.assertTrue(self.smart.status()["authorization_uncertain"])
+        self.assertIsNotNone(self.smart.validate_current_admission(12, start_when_idle=True))
+        self.smart._supervise_once()
+        self.assertEqual([x.args[0] for x in self.stop_sender.call_args_list], [True, False, False])
+        self.assertFalse(self.smart.status()["authorization_uncertain"])
+        self.assertTrue(self.smart.status()["restart_lockout"])
+
+    def test_incomplete_preparation_does_not_leave_previous_reading_live(self):
+        self.set_active()
+        self.smart.last_sensor.grid_total_w = 100
+        self.smart.last_sensor.l1_current_a = 1
+        self.smart.last_sensor.l1_power_w = 150
+        self.smart.wallbox_reader = Mock(return_value=WallboxSnapshot(
+            connected=True, ev_connected=True, status="KitComState:B", setpoint_a=12))
+        self.smart.kitcom_current_sender = Mock(return_value=(400, {"ok": False}))
+        result = self.smart.apply_current(12, "start", "MANUAL")
+        self.assertFalse(result["ok"])
+        self.assertIsNone(self.smart.status()["wallbox"]["setpoint_a"])
+        self.stop_sender.assert_not_called()
+
+    def test_auto_adjustment_uses_one_poll_and_actual_readback(self):
+        self.set_active()
+        self.smart._sensor_thread = Mock()
+        self.smart.config.mode = "raspi_auto"
+        self.smart.config.autopilot_dry_run = False
+        self.smart.wallbox_reader = Mock(return_value=self.smart.last_wallbox)
+        self.smart.kitcom_current_sender = Mock(return_value=(200, self.feedback(14, 12.55)))
+        with patch("evcharge_smart.compute_decision", return_value=ControlDecision(
+                action="set_current", source="RASPI_AUTO", target_amps=14, reason="grid_balance_adjust")):
+            self.smart._tick()
+        self.smart.wallbox_reader.assert_called_once()
+        self.smart.kitcom_current_sender.assert_called_once()
+        self.assertEqual(self.smart.status()["wallbox"]["setpoint_a"], 14)
+        self.assertEqual(self.smart.status()["wallbox"]["instant_current_a"], 12.55)
+        self.stop_sender.assert_not_called()
+
+    def test_stop_during_monitor_poll_discards_the_in_flight_sample(self):
+        self.serve()
+        self.set_active()
+        pending = self.smart.last_wallbox
+        responses = []
+
+        def stop_before_return(*_):
+            # Run a single monitor cycle with Stop arriving during serial I/O.
+            self.smart._stop.set()
+            responses.append(self.request("/api/control/stop", {})[0])
+            return pending
+
+        self.smart.wallbox_reader = stop_before_return
+        self.smart._observe_wallbox()
+        self.assertEqual(responses, [200])
+        self.assertEqual([call.args[0] for call in self.stop_sender.call_args_list], [False])
+        status = json.loads(self.request("/api/control/status/compact")[1])
+        self.assertTrue(status["kitcom_stale"])
+        self.assertIsNone(status["wallbox"]["instant_current_a"])
+        self.assertFalse(status["wallbox"]["charging"])
+        self.assertEqual(status["safety_state"], "monitor_only")
+        self.assertFalse(self.config.exists())
+
     def test_stop_latches_pause_even_without_telemetry(self):
         self.serve(True)
         self.smart.config.mode = "raspi_auto"
