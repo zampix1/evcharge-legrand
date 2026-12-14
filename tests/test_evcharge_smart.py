@@ -21,6 +21,7 @@ from evcharge_smart import (  # noqa: E402
     ControlRuntime,
     CRITICAL_SENSOR_FIELDS,
     ESPHomeProvider,
+    GridSample,
     HAProvider,
     ProviderChain,
     SOLAR_FOLLOW_HISTORY_ENTITIES,
@@ -29,6 +30,7 @@ from evcharge_smart import (  # noqa: E402
     SmartController,
     WallboxSnapshot,
     compute_decision,
+    read_entity_mapping,
     sensor_allows_local_fallback,
     sensor_snapshot_from_mapping,
     _kitcom_current_from_last_command,
@@ -144,6 +146,7 @@ class SmartDecisionTests(unittest.TestCase):
 
     def test_triphase_compensation_does_not_stop_when_l1_is_importing(self):
         snap = sensors(
+            pv_battery_soc_pct=72, pv_inverter_connected=True,
             l1_current_a=21.7,
             l1_power_w=5000.0,
             l2_power_w=-2000.0,
@@ -1577,6 +1580,212 @@ class ESPHomeWorkerRetryTests(unittest.TestCase):
         self.assertTrue(stop.is_set())
 
 
+class GridTrackingTests(unittest.TestCase):
+    def setUp(self):
+        self.config = ControlConfig(mode="raspi_auto", kitcom_current_command="CC", grid_charge_enabled=True,
+            grid_target_w=6000, min_amps=12, max_amps=32, min_change_delta_a=2,
+            contract_soft_w=6000, contract_hard_w=6600, import_stop_threshold_w=6600,
+            l1_current_soft_a=24, l1_power_soft_w=5400, l1_current_hard_a=28, l1_power_hard_w=6200)
+        self.sensor = sensors(source="esphome", ts=1000, grid_total_w=5172, import_total_w=5172,
+                              export_total_w=0, l1_current_a=18.7, l1_power_w=4096, l1_voltage_v=220)
+        self.box = self.reading()
+        self.run = runtime(now=1000, last_current_attempt_ts=950)
+        self.run.previous_grid_sample = GridSample.capture(sensors(ts=990), self.reading(990), 6000, False)
+
+    @staticmethod
+    def reading(ts=1000, cc=19, cci=16.7, **values):
+        return WallboxSnapshot.from_kitcom(
+            {"ok": True, "ts": ts, "values": dict(state="E", cc=str(cc), cci=str(cci), **values)}, 220)
+
+    def decide(self):
+        return compute_decision(self.config, self.sensor, self.box, self.run)
+
+    def test_from_19_a_uses_real_response_and_holds_below_target_without_reversing(self):
+        # Synthetic vehicle response, with constant household load across the three phases.
+        with TemporaryDirectory() as tmp, patch("evcharge_smart._now", return_value=1000) as clock:
+            smart = SmartController(Path(tmp) / "config.yaml")
+            smart.config = self.config
+            smart._append_control_log = Mock()
+            smart._arm_restart_gate("startup", delay_s=0)
+            commands = []
+
+            def send(amps, command, source, reason):
+                smart.note_current_wire_attempt()
+                self.assertEqual(command, "CC")
+                commands.append(amps)
+                after = self.reading(clock.return_value, amps, self.box.instant_current_a + 0.9)
+                return 200, {"ok": True, "after": after.raw["kitcom"]}
+
+            smart.kitcom_current_sender = send
+            smart.wallbox_reader = lambda *_: self.box
+            smart.provider_chain = ProviderChain([FixedProvider("esphome", self.sensor)])
+            for index in range(12):
+                now = clock.return_value = 1000 + 10 * index
+                extra = len(commands) * 0.9
+                self.sensor.ts = now
+                self.sensor.grid_total_w = self.sensor.import_total_w = 5172 + extra * 220
+                self.sensor.l1_current_a, self.sensor.l1_power_w = 18.7 + extra, 4096 + extra * 220
+                self.box = self.reading(now, 19 + len(commands), 16.7 + extra)
+                smart._tick()
+                if index == 0:
+                    for _ in range(3):
+                        smart.status()  # UI reads do not count as additional measurements.
+                    self.assertEqual(commands, [])
+                if index == 2:
+                    self.assertEqual(smart.last_decision.reason, "actuation_in_progress")
+            self.assertEqual(commands, [20, 21, 22])
+            self.assertEqual(self.sensor.grid_total_w, 5766)
+            self.assertEqual(smart.last_decision.details["target_amps_raw"], 20)
+            self.assertEqual((smart.last_decision.action, smart.last_decision.target_amps), ("noop", 22))
+
+    def test_every_field_and_kitcom_must_advance_after_the_previous_poll_and_write(self):
+        for key in CRITICAL_SENSOR_FIELDS:
+            with self.subTest(field=key):
+                self.sensor.field_ts = dict.fromkeys(CRITICAL_SENSOR_FIELDS, 1000)
+                self.sensor.field_ts[key] = 990
+                self.assertEqual(self.decide().action, "noop")
+        self.sensor.field_ts = {}
+        self.box = self.reading(990)
+        self.assertEqual(self.decide().action, "noop")
+        self.box = self.reading()
+        self.run.last_current_attempt_ts = 995
+        self.assertEqual(self.decide().action, "noop")
+        self.sensor.ts = 995
+        self.assertFalse(self.decide().details["ev_draw_credit_fresh"])
+        self.assertEqual(self.decide().action, "noop")
+
+    def test_one_step_requires_distinct_recent_evidence_and_respects_cooldown(self):
+        d = self.decide()
+        self.assertEqual((d.action, d.target_amps), ("set_current", 20))
+        self.assertEqual(d.details["credited_ev_current_a"], 16.7)
+        self.assertEqual(d.details["grid_margin_w"], 828)
+        self.run.last_restart_age_s = 2
+        self.assertEqual(self.decide().reason, "restart_cooldown")
+        self.run.last_restart_age_s = 300
+        self.run.restart_block_reason = "safety_restart_waiting_headroom"
+        self.assertEqual(self.decide().action, "noop")
+        self.run.restart_block_reason = None
+        self.run.previous_grid_sample = None
+        self.assertEqual(self.decide().details["grid_tracking"], "first_sample")
+
+    def test_full_pilot_projection_and_station_caps_still_bound_step(self):
+        for key in ("ccs", "ccel", "ccca"):
+            with self.subTest(cap=key):
+                self.box = self.reading(**{key: "19"})
+                self.assertEqual(self.decide().action, "noop")
+        self.box = self.reading()
+        self.config.max_amps = 19
+        self.assertEqual(self.decide().action, "noop")
+        self.config.max_amps = 32
+        self.sensor.l1_current_a = 20.8  # Adding 20 - 16.7 would exceed 24 A.
+        self.assertEqual(self.decide().action, "noop")
+        self.sensor.l1_current_a, self.sensor.l1_power_w = 18.7, 4700
+        self.assertEqual(self.decide().action, "noop")
+        self.sensor.l1_power_w = 4096
+        self.config.contract_hard_w = 5898  # 5172 + (20 - 16.7) * 220 exactly.
+        self.config.contract_soft_w = 5600
+        self.assertEqual(self.decide().action, "noop")
+
+    def test_no_further_step_when_car_does_not_follow_the_pilot(self):
+        self.box = self.reading(cc=20, cci=16.75)
+        self.run.last_grid_step = self.run.previous_grid_sample
+        self.run.previous_grid_sample = GridSample.capture(sensors(ts=990), self.reading(990, 20), 6000, False)
+        self.assertEqual(self.decide().details["grid_tracking"], "waiting_for_draw")
+        self.assertEqual(self.decide().action, "noop")
+
+        # A household load disappearing must not be mistaken for an EV response.
+        self.sensor.grid_total_w = self.sensor.import_total_w = 4800
+        self.assertEqual(self.decide().action, "noop")
+        self.box = self.reading(cc=20, cci=17.7)
+        self.assertTrue(self.decide().details["grid_step_confirmed"])
+        self.assertEqual(self.decide().action, "set_current")
+
+    def test_startup_with_active_session_is_not_an_idle_restart(self):
+        with TemporaryDirectory() as tmp, patch("evcharge_smart._now", return_value=1000):
+            smart = SmartController(Path(tmp) / "config.yaml")
+            smart.config, smart.last_sensor, smart.last_wallbox = self.config, self.sensor, self.box
+            smart._arm_restart_gate("startup", delay_s=0)
+            self.assertFalse(smart.status()["restart_lockout"])
+            self.assertIsNotNone(smart.validate_current_admission(12, start_when_idle=True))
+            smart.last_wallbox = self.reading(984)
+            self.assertTrue(smart.status()["restart_lockout"])
+            smart.last_wallbox = self.box
+            smart._arm_restart_gate("hard_limit_stop")
+            self.assertTrue(smart.status()["restart_lockout"])
+            smart._previous_grid_sample = self.run.previous_grid_sample
+            smart._publish_sensor(sensors(ts=980))
+            self.assertIsNone(smart._previous_grid_sample)
+
+    def test_near_target_hold_then_reduce_one_amp_on_excess(self):
+        self.box = self.reading(cc=21, cci=19.9)
+        self.sensor.grid_total_w = self.sensor.import_total_w = 5760
+        self.assertEqual((self.decide().action, self.decide().target_amps), ("noop", 21))
+        self.sensor.grid_total_w = self.sensor.import_total_w = 6040
+        d = self.decide()
+        self.assertEqual((d.action, d.target_amps), ("set_current", 20))
+
+    def test_initial_large_ramp_is_still_available_with_native_feedback(self):
+        self.sensor.grid_total_w = self.sensor.import_total_w = 2500
+        self.sensor.l1_current_a, self.sensor.l1_power_w = 12, 2500
+        self.box = self.reading(cc=12, cci=11)
+        self.run.previous_grid_sample = None
+        self.assertEqual((self.decide().action, self.decide().target_amps), ("set_current", 23))
+
+    def test_station_cap_can_turn_a_large_ramp_into_a_single_guarded_step(self):
+        self.sensor.grid_total_w = self.sensor.import_total_w = 4350
+        self.box = self.reading(ccel=20)
+        d = self.decide()
+        self.assertEqual((d.action, d.target_amps, d.details["grid_tracking"]), ("set_current", 20, "step"))
+        self.box = self.reading(ccel="unknown")
+        self.assertEqual(self.decide().action, "noop")
+
+    def test_no_special_step_in_other_policies_or_without_live_cc(self):
+        for mode in ("manual", "safe", "off", "ha_primary"):
+            with self.subTest(mode=mode):
+                self.run.effective_mode = mode
+                self.assertNotEqual(self.decide().action, "set_current")
+        self.run.effective_mode = "raspi_auto"
+        self.config.grid_charge_enabled = False
+        self.assertEqual(self.decide().action, "noop")
+        self.config.grid_charge_enabled = True
+        self.config.kitcom_current_command = "CCS"
+        self.assertEqual(self.decide().action, "noop")
+        self.config.kitcom_current_command = "CC"
+        self.sensor.source = "ha"
+        self.assertEqual(self.decide().action, "noop")
+        self.sensor.source = "esphome"
+        self.box.raw["operational_source"] = "rs485_modbus"
+        self.assertEqual(self.decide().action, "noop")
+        self.box = self.reading(984)
+        self.assertEqual(self.decide().action, "noop")
+        self.box = self.reading(cci=None)
+        self.assertEqual(self.decide().action, "noop")
+
+    def test_boost_needs_its_own_samples_and_ends_on_soc_or_expiry(self):
+        self.config.grid_charge_enabled = False
+        self.config.grid_target_w = -100
+        self.config.ev_grid_boost_until_soc_pct = 50
+        self.sensor.ev_soc_pct = 45
+        self.assertEqual(self.decide().action, "noop")
+        self.run.previous_grid_sample = GridSample.capture(sensors(ts=990), self.reading(990), 6000, True)
+        self.assertEqual(self.decide().target_amps, 20)
+        for soc in (50, None):
+            self.sensor.ev_soc_pct = soc
+            self.assertEqual(self.decide().reason, "ev_renewable_grid_import_stop")
+
+    def test_hard_limits_and_stale_stop_outrank_confirmed_margin(self):
+        self.sensor.ts = 984
+        self.assertEqual(self.decide().reason, "sensor_stale_stop")
+        self.config.sensor_stale_s = 45
+        self.assertEqual((self.decide().action, self.decide().reason), ("stop", "sensor_stale_stop"))
+        self.sensor.ts = 1000
+        self.sensor.l1_current_a = 28
+        self.assertEqual(self.decide().safety_state, "hard_limit")
+        self.sensor.l1_current_a = 18.7
+        self.sensor.grid_total_w = self.sensor.import_total_w = 6600
+        self.assertEqual(self.decide().safety_state, "hard_limit")
+
+
 class AutomaticHeadroomTests(unittest.TestCase):
     def setUp(self):
         self.config = ControlConfig(mode="raspi_auto", max_amps=32, grid_target_w=6000,
@@ -1838,6 +2047,7 @@ class SafetyActuationTests(unittest.TestCase):
         controller.config.l1_current_hard_a = 40
         controller.config.l1_power_hard_w = 12000
         controller.last_sensor = sensors(ts=1000, l1_power_w=3000, l2_power_w=-2000, l3_power_w=-2000,
+                                         pv_battery_soc_pct=72, pv_inverter_connected=True,
                                          grid_total_w=-1000, import_total_w=0, export_total_w=1000)
         self.assertIsNone(controller.validate_current_admission(16, start_when_idle=True))  # -1000 + 3680 = 2680 W
         self.assertIsNone(controller.validate_current_admission(32, start_when_idle=True))  # -1000 + 7360 = 6360 W
@@ -1961,6 +2171,121 @@ class SafetyActuationTests(unittest.TestCase):
                                        "response": {"after": {"values": {"cc": "32"}}}}
             controller.last_command_ts = 1100
             self.assertEqual(controller.validate_current_admission(16, wallbox=self.box)["safety_state"], "sensor_stale")
+
+    def _missing_cc_readback(self, *, command="CC", **changes):
+        self.clock[0] = 1000
+        self.box = WallboxSnapshot.from_kitcom(
+            {"ts": 999, "ok": True, "values": {"state": "E", "cc": "22", "cci": "21.6"}}, 230)
+        planned = f"{command}:20"
+        response = dict(
+            ok=False, operation="kitcom_current_set", readback_pending=True, actuation_generation=7,
+            planned_command=planned, writes=[{"command": planned, "ok": True, "raw": [planned]}],
+            before={"values": {"state": "E", "cc": "22"}}, after={"values": {"state": "E"}},
+            last_error="current readback not confirmed: expected CC:20",
+        )
+        response.update(changes)
+        controller = self.controller()
+        controller.config.kitcom_current_command = command
+
+        def send(amps, *args):
+            controller.note_current_wire_attempt()
+            self.calls.append(("current", amps))
+            self.clock[0] = 1002
+            return 400, response
+
+        controller.kitcom_current_sender = send
+        result = controller.apply_current(20, "grid_balance_adjust", "RASPI_AUTO")
+        self.assertFalse(result["ok"])
+        self.assertFalse(controller.last_wallbox.connected)
+        self.clock[0] = 1008
+        self.box = WallboxSnapshot.from_kitcom({
+            "ok": True, "read_ok": True, "ts": 1005, "actuation_generation": 7,
+            "values": {"cc": "20", "state": "E", "cci": "19.61"},
+            "queries": {"CC?": {"raw": ["CC:20", "CCI:19.61"]}, "State?": {"raw": ["State:E"]}},
+        }, 230)
+        return controller, result
+
+    def test_late_cc_confirmation_preserves_original_failure_and_never_acts_as_cached_command(self):
+        controller, original = self._missing_cc_readback()
+        controller._tick()
+        current = controller.status()["last_command"]
+        self.assertTrue(current["ok"])
+        self.assertFalse(original["ok"])
+        self.assertEqual(current["response"], original["response"])
+        self.assertEqual(current["late_readback"]["initial_error"], original["error"])
+        self.assertEqual(current["late_readback"]["initial_http_status"], 400)
+        self.assertEqual(current["late_readback"]["sample_ts"], 1005)
+        self.assertEqual(current["ts"], original["ts"])
+        self.assertEqual(controller.last_command_ts, 1002)
+        self.assertEqual(controller._last_current_attempt_ts, 1002)
+        self.assertIsNone(_kitcom_current_from_last_command(current))
+        self.assertEqual(controller.last_wallbox.setpoint_a, 20)
+        self.assertEqual(controller.last_wallbox.raw["kitcom"]["ts"], 1005)
+        controller._tick()
+        self.assertEqual(self.calls, [("current", 20)])
+        events = [call.args[0]["event"] for call in controller._append_control_log.call_args_list]
+        self.assertEqual(events, ["apply_current_via_kitcom", "kitcom_current_confirmed_late"])
+
+    def test_late_cc_confirmation_requires_missing_readback_after_exact_active_ack(self):
+        for changes in ({"readback_pending": False}, {"command": "CCS"}, {"actuation_generation": None},
+                        {"writes": [{"ok": False, "command": "CC:20"}]},
+                        {"after": {"values": {"state": "Z"}}},
+                        {"planned_command": "CC:22"}, {"operation": "kitcom_current_prepare_start"}):
+            with self.subTest(changes=changes):
+                controller, result = self._missing_cc_readback(**changes)
+                controller._tick()
+                self.assertEqual(controller.last_command, result)
+
+    def test_late_cc_confirmation_requires_first_fresh_unambiguous_poll_in_same_generation(self):
+        for changes in ({"ts": 1002}, {"ts": 1009}, {"ok": False}, {"read_ok": False},
+                        {"actuation_generation": 8}, {"actuation_generation": None},
+                        {"values": {"state": "E", "cc": "20", "error": "32"}},
+                        {"values": {"state": "B", "cc": "20"}},
+                        {"values": {"state": "E", "cc": "22"}},
+                        {"queries": {"CCS?": {"raw": ["CC:20"]}}},
+                        {"queries": {"CC?": {"raw": ["CC:20"]}, "CCS?": {"raw": ["CC:22", "CCS:32"]}}},
+                        {"queries": {"CC?": {"raw": ["CC:20", "CC:22"]}}},
+                        {"queries": {"CC?": {"raw": ["CC:20", "NACK"]}}}):
+            with self.subTest(changes=changes):
+                controller, original = self._missing_cc_readback()
+                box = self.box
+                self.box = WallboxSnapshot.from_kitcom({**box.raw["kitcom"], **changes}, 230)
+                controller._tick()
+                self.box = box
+                controller._tick()  # a later coincidence must not override a conflicting observation
+                self.assertEqual(controller.last_command, original)
+
+    def test_late_cc_confirmation_expires_on_delay_stop_mode_change_invalidation_or_new_attempt(self):
+        for case in ("expiry", "stop", "mode", "invalidate", "wire"):
+            with self.subTest(case=case):
+                controller, original = self._missing_cc_readback()
+                if case == "expiry":
+                    self.clock[0] = 1018
+                    self.box.raw["kitcom"]["ts"] = 1017
+                    controller.provider_chain = ProviderChain([FixedProvider("mock", sensors(ts=1018))])
+                elif case == "stop":
+                    original = controller.stop_charging("MANUAL", "stop")
+                elif case == "mode":
+                    controller.set_mode("manual")
+                elif case == "invalidate":
+                    controller.invalidate_wallbox()
+                else:
+                    controller.note_current_wire_attempt()
+                controller._tick()
+                self.assertEqual(controller.last_command, original)
+
+    def test_late_cc_confirmation_never_precedes_a_safety_stop_after_slow_poll(self):
+        controller, _ = self._missing_cc_readback()
+        self.box.raw["kitcom"]["ts"] = 1013
+        def delayed(*_):
+            self.clock[0] = 1016
+            return self.box
+        controller.wallbox_reader = delayed
+        controller._tick()
+        self.assertEqual(self.calls, [("current", 20), ("authorization", False)])
+        self.assertEqual(controller.last_decision.reason, "sensor_stale_stop")
+        events = [call.args[0]["event"] for call in controller._append_control_log.call_args_list]
+        self.assertEqual(events, ["apply_current_via_kitcom", "stop"])
 
     def test_previous_cc_cannot_outlive_its_freshness_or_a_subsequent_attempt(self):
         controller = self.controller()
@@ -3615,6 +3940,305 @@ class EvGridBoostTests(unittest.TestCase):
             self.assertEqual(load_config(path).ev_grid_boost_until_soc_pct,50.1)
             self.assertEqual(controller.status()["control_config"]["ev_grid_boost_until_soc_pct"],50.1)
             sender.assert_not_called()
+
+
+class CompensationLossTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        clock = patch("evcharge_smart._now", return_value=1001)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.auth = Mock(return_value=(200, {"ok": True}))
+        self.controller = SmartController(Path(temp.name) / "control.yaml", kitcom_authorization_sender=self.auth)
+        self.controller._append_control_log = Mock()
+        self.config = ControlConfig(mode="raspi_auto", min_amps=12, max_amps=32, kitcom_current_command="CC",
+                                    grid_target_w=-100, ev_grid_boost_until_soc_pct=55,
+                                    l1_current_soft_a=24, l1_current_hard_a=28, l1_power_soft_w=5400,
+                                    l1_power_hard_w=6200, contract_soft_w=6000, contract_hard_w=6600)
+        self.controller.config = self.config
+        self.box = self.controller.last_wallbox = self.reading()
+        self.sample = self.controller.last_sensor = sensors(
+            source="esphome", ts=1000, l1_voltage_v=220, l1_current_a=20, l1_power_w=4400,
+            l2_power_w=-3000, l3_power_w=100, grid_total_w=1500, import_total_w=1500, export_total_w=0,
+            ev_soc_pct=45, pv_battery_soc_pct=30, pv_inverter_connected=True, pv_battery_power_w=9600)
+
+    @staticmethod
+    def reading(cc=32, draw=31.5, state="E", ts=1000):
+        return WallboxSnapshot.from_kitcom(
+            {"ok": True, "ts": ts, "values": {"state": state, "cc": str(cc), "cci": str(draw)}}, 220)
+
+    def decide(self, **kw):
+        return compute_decision(self.config, self.sample, self.box, runtime(now=self.clock.return_value, **kw))
+
+    def test_exposure_stop_before_low_soc_hold_in_all_modes(self):
+        for mode in ("raspi_auto", "manual", "ha_primary", "off"):
+            with self.subTest(mode=mode):
+                d = self.decide(effective_mode=mode, actuation_guard_active=True, manual_override_active=True)
+                self.assertEqual((d.action, d.source, d.reason), ("stop", "SAFETY", "compensation_loss_stop"))
+                self.assertEqual(d.details["compensation_loss_w"], 9600)
+                self.assertEqual(d.details["compensation_ceiling_a"], 8)
+                self.assertFalse(d.may_increase)
+
+    def test_sdm_only_with_ha_down_or_old_dc_keeps_phase_reserve_even_on_mixed_scan(self):
+        self.sample.pv_battery_soc_pct = self.sample.pv_inverter_connected = None
+        self.sample.field_ts = {k: 1000 for k in (*CRITICAL_SENSOR_FIELDS, "l2_power_w", "l3_power_w")}
+        for stamp in (None, 969, 1100):
+            self.sample.field_ts["pv_battery_power_w"] = stamp
+            self.sample.l1_power_w = 4550
+            d = self.decide()
+            self.assertEqual(d.action, "stop")
+            self.assertEqual(d.details["compensation_loss_w"], 9000)
+            self.assertEqual(d.details["compensation_ceiling_a"], 11)
+
+    def test_active_boost_with_healthy_bank_preserved_but_low_cell_overrides_high_soc(self):
+        self.sample.pv_battery_soc_pct = 75
+        self.assertEqual(self.decide().action, "noop")
+        self.sample.pv_battery_warning = "pv_pack_3_min_cell_v"
+        self.assertEqual(self.decide().reason, "compensation_loss_stop")
+        self.controller._supervise_once()
+        self.auth.assert_called_once_with(False, "SAFETY", "compensation_loss_stop")
+        self.assertIsNotNone(self.controller._restart_gate)
+
+    def test_preventive_reduction_before_alarm_and_no_second_start_or_stop_on_same_scan(self):
+        self.sample.pv_battery_soc_pct = 35
+        self.sample.pv_battery_power_w = 8800
+        self.sample.grid_total_w = self.sample.import_total_w = 0
+        self.sample.l1_power_w, self.sample.l1_current_a = 4400, 20
+        self.sample.l2_power_w, self.sample.l3_power_w = -2800, -1600
+        d = self.decide(actuation_guard_active=True)
+        self.assertEqual((d.action, d.source, d.target_amps), ("set_current", "SAFETY", 18))
+        self.assertFalse(d.may_increase)
+        c = self.controller
+        c._wallbox_snapshot = Mock(return_value=self.box)
+        c._read_sensor_once = Mock(return_value=self.sample)
+        def reduce(amps, command, source, reason):
+            self.assertEqual((amps, source, reason), (18, "SAFETY", "compensation_loss_reduce"))
+            c.note_current_wire_attempt()
+            c._supervise_once()
+            return 200, {"ok": True, "after": self.reading(18, 17, ts=1001).raw["kitcom"]}
+        c.kitcom_current_sender = Mock(side_effect=reduce)
+        c._tick()
+        c.kitcom_current_sender.assert_called_once()
+        c._supervise_once()
+        self.auth.assert_not_called()
+        c.last_sensor.grid_total_w = 6600
+        c._supervise_once()
+        self.auth.assert_called_once_with(False, "SAFETY", "hard_limit_stop")
+
+    def test_no_credit_for_stale_prewrite_or_unknown_cci(self):
+        for box, last_write in [(self.reading(ts=984), 0), (self.reading(), 1000), (self.reading(draw=""), 0)]:
+            self.box = box
+            self.assertEqual(self.decide(last_current_attempt_ts=last_write).action, "stop")
+
+    def test_l1_alone_limits_and_below_minimum_stops(self):
+        s = self.sample
+        s.pv_battery_power_w = 3600
+        s.l2_power_w, s.l3_power_w = -1200, -1200
+        s.l1_power_w, s.l1_current_a = 4100, 19.2
+        s.grid_total_w = s.import_total_w = 1700
+        self.box = self.reading(21, 20)
+        d = self.decide()
+        self.assertEqual(d.reason, "compensation_loss_reduce")
+        self.assertEqual(d.target_amps, 19)
+        self.box = self.reading(12, 12)
+        self.assertEqual(self.decide().reason, "compensation_loss_stop")
+
+    def test_boost_in_bypass_without_support_and_ordinary_grid_ramp(self):
+        s = self.sample
+        s.grid_total_w = s.import_total_w = 5740
+        s.l1_power_w, s.l1_current_a, s.l1_voltage_v = 4100, 19, 220
+        s.l2_power_w, s.l3_power_w = 1100, 540
+        s.pv_battery_power_w, s.pv_battery_soc_pct = 0, 21
+        s.pv_battery_warning = "pv_pack_3_soc_pct"
+        self.box = self.reading(17, 16.4)
+        self.box.ev_power_w = 3608
+        self.assertTrue(self.decide().details["ev_grid_boost_active"])
+        self.assertEqual(self.decide().action, "noop")
+        self.assertNotIn("compensation_loss_w", self.decide().details)
+        self.controller._supervise_once()
+        self.auth.assert_not_called()
+
+    def test_block_start_and_final_admission_when_battery_drops_during_preparation(self):
+        c = self.controller
+        self.sample.l1_current_a, self.sample.l1_power_w = 7, 1400
+        self.sample.l2_power_w, self.sample.l3_power_w = 60, 40
+        self.box = self.reading(12, 0, "B")
+        self.assertEqual(self.decide().reason, "compensation_waiting_headroom")
+        self.assertFalse(c._restart_headroom_ok(self.config, self.sample, 12))
+        self.assertEqual(c.validate_current_admission(12, start_when_idle=True,
+                         wallbox=self.box)["safety_state"], "compensation_loss")
+        self.sample.pv_battery_soc_pct = 55
+        self.assertEqual(self.decide().action, "start")
+        def sender(*args):
+            self.sample.pv_battery_soc_pct = 35
+            return 200, {"ok": True}
+        c.kitcom_current_sender = sender
+        result = c.apply_current(12, "start", "HA", observation=self.box)
+        self.assertFalse(result["ok"])
+        self.assertIn("inverter", result["error"])
+        self.auth.assert_not_called()
+
+    def test_sudden_support_loss_at_high_soc_between_ticks_and_failed_stop_retry(self):
+        c = self.controller
+        self.sample.pv_battery_soc_pct = 75
+        c._supervise_once()
+        self.auth.assert_not_called()
+        self.clock.return_value = 1006
+        c.last_sensor = sensors(ts=1005, grid_total_w=6150, l1_current_a=23, l1_power_w=5200,
+                                l2_power_w=600, l3_power_w=350, pv_battery_power_w=0, pv_battery_soc_pct=75,
+                                pv_inverter_connected=True)
+        self.auth.side_effect = [(503, {"ok": False}), (200, {"ok": True})]
+        c._supervise_once()
+        self.auth.assert_called_once_with(False, "SAFETY", "compensation_loss_stop")
+        c._supervise_once()
+        self.assertEqual(self.auth.call_count, 1)
+        c._supervisor_attempt_mono -= 3
+        c._supervise_once()
+        self.assertEqual(self.auth.call_count, 2)
+        self.assertTrue(c._supervisor_stop_ok)
+
+    def test_ramp_without_loss_is_not_a_collapse(self):
+        self.sample.pv_battery_soc_pct = 75
+        self.controller._supervise_once()
+        self.controller.last_sensor = sensors(ts=1001, grid_total_w=6090, l1_power_w=5530, l1_current_a=25,
+                                              l2_power_w=-3000, l3_power_w=3560, pv_battery_soc_pct=75,
+                                              pv_battery_power_w=9600, pv_inverter_connected=True)
+        self.controller._supervise_once()
+        self.auth.assert_not_called()
+
+    def test_pack_mapping_rejects_unknown_signals_and_duplicate_sources(self):
+        path = self.controller.config_path.parent / "entities.json"
+        for fields in ({"pv_pack_5_soc_pct": "sensor.extra"},
+                       {"pv_pack_1_fault_status": "sensor.unclassified"},
+                       {"pv_pack_1_soc_pct": "sensor.level", "pv_pack_2_soc_pct": "sensor.level"}):
+            with self.subTest(fields=fields):
+                path.write_text(json.dumps({"sensors": fields}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    read_entity_mapping(str(path))
+
+    def test_only_mapped_recent_numeric_pack_warnings_are_used(self):
+        from unittest.mock import MagicMock
+        self.clock.return_value = 100000
+        recent = datetime.fromtimestamp(99995, timezone.utc).isoformat()
+        old = datetime.fromtimestamp(10000, timezone.utc).isoformat()
+        future = datetime.fromtimestamp(100030, timezone.utc).isoformat()
+        key = "pv_pack_1_min_cell_v"
+        provider = HAProvider({key: "sensor.cell"})
+        for value, stamp, expected in [("3.00", recent, key), ("3.01", recent, None),
+                                       ("2.97", old, None), ("2.97", future, None),
+                                       ("unavailable", recent, None), ("2.97", None, None)]:
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps([
+                {"entity_id": "sensor.cell", "state": value, "last_reported": stamp},
+                {"entity_id": "sensor.unmapped_cell", "state": "2.5", "last_reported": recent},
+            ]).encode()
+            with self.subTest(value=value, stamp=stamp), patch.dict("os.environ", {
+                    "HA_URL": "http://ha.invalid", "HA_TOKEN": "test-only"
+            }), patch("evcharge_smart.urlopen", return_value=response):
+                sample = provider.read_snapshot(self.config)
+                self.assertTrue(sample.ok)
+                self.assertEqual(sample.pv_battery_warning, expected)
+
+    def test_ha_merge_retains_real_battery_report_times_and_native_grid(self):
+        from unittest.mock import MagicMock
+        reported = datetime.fromtimestamp(995, timezone.utc).isoformat()
+        response = MagicMock()
+        for key, value in [("pv_pack_3_warning_flags", 32768), ("pv_pack_2_min_cell_v", 2.98),
+                           ("pv_pack_4_soc_pct", 0), ("pv_pack_1_protect_flags", 1)]:
+            name = "sensor.example_pack_status"
+            mapping = self.controller.config_path.parent / "entities.json"
+            mapping.write_text(json.dumps({"sensors": {
+                key: name, "pv_battery_power_w": "sensor.example_discharge"
+            }}), encoding="utf-8")
+            provider = HAProvider(read_entity_mapping(str(mapping))["sensors"])
+            response.__enter__.return_value.read.return_value = json.dumps([
+                {"entity_id": name, "state": str(value), "last_reported": reported},
+                {"entity_id": "sensor.example_discharge", "state": "9600", "last_reported": reported},
+                {"entity_id": "sensor.example_grid", "state": "50000", "last_reported": reported},
+            ]).encode()
+            self.sample.pv_battery_power_w = None
+            self.sample.pv_battery_soc_pct = 71
+            self.sample.field_ts = {k: 1000 for k in (*CRITICAL_SENSOR_FIELDS, "pv_battery_soc_pct", "pv_inverter_connected")}
+            with patch.dict("os.environ", {"HA_URL": "http://ha.invalid", "HA_TOKEN": "test-only"}), \
+                    patch("evcharge_smart.urlopen", return_value=response):
+                merged = ProviderChain([FixedProvider("esphome", self.sample), provider]).read_snapshot(self.config)
+            self.assertEqual(merged.pv_battery_warning, key)
+            self.assertEqual(merged.measurement_ts("pv_battery_warning"), 995)
+            self.assertEqual(merged.measurement_ts("pv_battery_power_w"), 995)
+            self.assertEqual((merged.ts, merged.grid_total_w), (1000, 1500))
+            self.assertEqual(compute_decision(self.config, merged, self.box, runtime(now=1001)).action, "stop")
+
+    def test_in_flight_authorization_reports_progress_without_faking_connectivity(self):
+        c = self.controller
+        self.sample.l1_current_a, self.sample.l1_power_w = 7, 1400
+        self.sample.pv_battery_soc_pct = 70
+        c.kitcom_current_sender = Mock(return_value=(200, {"ok": True}))
+        def authorize(*args):
+            status = c.status()
+            self.assertFalse(status["wallbox_operational"])
+            self.assertTrue(status["kitcom_stale"])
+            self.assertEqual(status["target_reason"], "actuation_in_progress")
+            self.assertIsNone(status["wallbox"]["instant_current_a"])
+            return 503, {"ok": False}
+        c.kitcom_authorization_sender = authorize
+        self.assertFalse(c.apply_current(12, "test", "MANUAL", observation=self.reading(12, 0, "B"))["ok"])
+        c.kitcom_current_sender.assert_called_once()
+        self.assertEqual(c.status()["target_reason"], "wallbox_offline")
+
+    def test_rs485_cap_alone_is_never_used_for_a_preventive_current_write(self):
+        self.sample.pv_battery_power_w = 7400
+        self.box.raw = {"operational_source": "rs485_modbus", "rs485": {"ts": 1000, "ok": True}}
+        d = self.decide(control_setpoint_a=32)
+        self.assertEqual((d.action, d.reason), ("stop", "compensation_loss_stop"))
+
+    def test_failed_preventive_reduction_revokes_authorization_and_blocks_restart(self):
+        c = self.controller
+        self.sample.pv_battery_power_w = 8000
+        self.sample.l2_power_w, self.sample.l3_power_w = -2000, -900
+        self.assertEqual(self.decide().reason, "compensation_loss_reduce")
+        c._wallbox_snapshot = Mock(return_value=self.box)
+        c._read_sensor_once = Mock(return_value=self.sample)
+        c.kitcom_current_sender = Mock(return_value=(503, {"ok": False}))
+        c._tick()
+        self.auth.assert_called_once_with(False, "SAFETY", "compensation_loss_stop")
+        self.assertEqual(c._restart_gate.reason, "compensation_loss_stop")
+
+    def test_atomic_native_sample_does_not_refresh_ha_discharge(self):
+        self.sample.pv_battery_power_w = None
+        mirror = sensors(ts=900, pv_battery_power_w=9600)
+        selected = ProviderChain([FixedProvider("esphome", self.sample),
+                                  FixedProvider("ha", mirror)]).read_snapshot(self.config)
+        self.assertEqual(selected.measurement_ts("pv_battery_power_w"), 900)
+        self.assertEqual(selected.measurement_ts("grid_total_w"), 1000)
+        d = compute_decision(self.config, selected, self.box, runtime(now=1001))
+        self.assertEqual(d.details["compensation_loss_w"], 9000)
+
+    def test_exposed_inverter_stop_is_independent_of_usb_poll_and_never_uses_ha_grid(self):
+        c = self.controller
+        c.last_wallbox = WallboxSnapshot()
+        c.wallbox_reader = Mock(side_effect=AssertionError("watchdog cannot poll"))
+        c._supervise_once()
+        self.auth.assert_called_once_with(False, "SAFETY", "compensation_loss_stop")
+        c.wallbox_reader.assert_not_called()
+
+    def test_waiting_charge_recovers_only_after_stable_uncompensated_headroom(self):
+        c = self.controller
+        c.stop_charging("SAFETY", "compensation_loss_stop")
+        self.config.start_export_stable_s = 5
+        with patch("evcharge_smart.time.monotonic", return_value=c._restart_gate.until_mono + 1) as mono:
+            self.clock.return_value = self.sample.ts = 1200
+            c._publish_sensor(self.sample)
+            self.assertIsNotNone(c._restart_block(12))
+            for stamp in (1205, 1210):
+                self.clock.return_value = stamp
+                mono.return_value += 5
+                c._publish_sensor(sensors(ts=stamp, grid_total_w=1500, l1_power_w=1100, l1_current_a=5,
+                                           l2_power_w=300, l3_power_w=100, pv_battery_power_w=0,
+                                           pv_battery_soc_pct=21))
+                if stamp == 1205:
+                    self.assertIsNotNone(c._restart_block(12))
+            self.assertIsNone(c._restart_block(12))
 
 
 class NativeTransportAndSolarFetchTests(unittest.TestCase):

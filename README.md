@@ -23,7 +23,7 @@ The native driver was developed on a Green'Up installation. Compatibility across
 
 ## Start here
 
-**Upgrading to beta.4?** Update the gateway, bundled dashboard and optional [Home Assistant package](home-assistant/README.md) together. Reload the browser. The [USB sample age](docs/KITCOM_USB.md#reading-state) helps distinguish a recent measurement from a lost connection. Station readings expire after 15 seconds.
+**Upgrading to beta.5?** Update the gateway, bundled dashboard and optional [Home Assistant package](home-assistant/README.md) together, then reload the browser. Review the [inverter assumptions](docs/SMART_CONTROL.md#loss-of-three-phase-inverter-support) before enabling control. The controller can now reserve headroom for lost inverter output. The new [battery pack inputs](docs/SMART_CONTROL.md#optional-battery-pack-signals) are optional.
 
 **Coming from beta.1 or beta.2?** The [manual API](docs/KITCOM_USB.md#manual-control-and-stop) now requires a fresh manual session. On the dashboard select **Manuale** before Start or Apply. Stop remains accessible independently. Read the [upgrade and recovery instructions](docs/INSTALL.md#5-upgrade-or-roll-back) first.
 

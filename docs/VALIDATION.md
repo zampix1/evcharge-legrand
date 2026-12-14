@@ -26,6 +26,13 @@ and run the commands above from the extracted directory. See the
 [release procedure](PACKAGE.md) for publication criteria and
 [GitHub Releases](https://github.com/zampix1/evcharge-legrand/releases) for available builds.
 
+## Beta.5 regression coverage · 2026-12-15
+
+- A simulated vehicle draws less than its current limit. The controller moves from 19 A to 22 A in three confirmed steps. Tests vary the phase load, target, sample ages, station limits and vehicle response. A larger household load reduction alone cannot confirm a step.
+- Simulated battery discharge and phase exports exercise preventive reductions, low cell warnings, stale optional data, mixed meter scans, a sudden drop in support at high SOC, failed Stop retries and restart gating. These cases test the software model. They cannot establish how fast physical equipment will respond.
+- Serial tests split replies across reads and delay the current confirmation. Stop, a competing operation, conflicting replies or expiry must prevent late confirmation. Slow diagnostics must leave room for current readings without refreshing older fields.
+- The dashboard and HA package distinguish pending authorization from confirmed charging. The pending state does not enable another start. An unsuccessful authorization leaves the station status unknown until fresh feedback arrives.
+
 ## Beta.4 regression coverage · 2026-12-12
 
 - Fake serial tests exercise independent fast and diagnostic queries, lock contention, partial responses, clock changes and expiry after 15 seconds. The Linux pseudo-terminal also checks that a current of zero stays distinguishable from an unavailable reading.

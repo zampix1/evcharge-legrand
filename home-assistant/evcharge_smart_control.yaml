@@ -54,7 +54,10 @@ template:
           {% set w = state_attr(g, 'wallbox') or {} %}
           {% set amps = w.get('instant_current_a') %}
           {% set watts = w.get('ev_power_w') %}
-          {% if not fresh %}Lettura wallbox non aggiornata
+          {% if state_attr(g, 'wallbox_operational') is false
+                and state_attr(g, 'target_reason') == 'actuation_in_progress'
+                and state_attr(g, 'safety_state') == 'cooldown' %}Avvio in corso
+          {% elif not fresh %}Lettura wallbox non aggiornata
           {% elif not w.get('connected') or not state_attr(g, 'wallbox_operational') %}Collegamento assente
           {% elif is_number(amps) and amps | float > 0.5 %}In carica
           {% elif not is_number(amps) and is_number(watts) and watts | float > 150 %}In carica

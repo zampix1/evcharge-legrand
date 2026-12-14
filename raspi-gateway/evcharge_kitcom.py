@@ -78,9 +78,9 @@ KITCOM_CURRENT_SNAPSHOT_QUERIES = [
     "CCS?",
     "CCEl?",
 ]
-# Query diagnostiche lente: lette dal polling periodico solo quando la cache
-# scade (default 10 min), poi fuse nei values cosi' decoded resta popolato.
+# Refresh optional diagnostics in small batches, prioritizing station faults.
 KITCOM_SLOW_SNAPSHOT_QUERIES = [
+    "Error?",
     "FM?",
     "BT?",
     "Initialized?",
@@ -93,9 +93,9 @@ KITCOM_SLOW_SNAPSHOT_QUERIES = [
     # meter energia / dynamic load management, diagnostici a bassa frequenza.
     "ModbusEMA?",
     "ModbusDLMA?",
-    "Error?",
 ]
 KITCOM_SLOW_SNAPSHOT_TTL_S = 600.0
+KITCOM_DIAGNOSTIC_BUDGET_S = 0.8
 KITCOM_MAX_AGE_S = 15.0
 KITCOM_CURRENT_WRITE_COMMANDS = frozenset({"CC", "CCS", "CCEl"})
 KITCOM_RESET_COMMAND = "Reset"
@@ -220,6 +220,8 @@ class _LockedSerialHandle:
         self._lock = lock
         self._priority_stop = priority_stop
         self._closed = False
+        self._rx_tail = bytearray()
+        self._carried_line = ""
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._handle, name)
@@ -418,6 +420,28 @@ def _matches_ack(lines: list[str], field: str, expected: str, *, required: bool 
     return seen or not required
 
 
+def kitcom_current_readback(snapshot: dict[str, Any], field: str, expected: str) -> bool | None:
+    """True for dedicated proof, None for silence, False for a veto."""
+    queries = snapshot.get("queries") or {}
+    dedicated = queries.get(field + "?")
+    if not dedicated or not isinstance(dedicated.get("raw"), list):
+        return False
+    state = (snapshot.get("values") or {}).get("state")
+    # A late frame or another fast query can veto a change, never prove it.
+    for query in KITCOM_CURRENT_SNAPSHOT_QUERIES:
+        result = queries.get(query, {})
+        lines = list(result.get("raw") or [])
+        if result.get("carried"):
+            lines.append(result["carried"])
+        if not _matches_ack(lines, field, expected, required=False):
+            return False
+        if state and not _matches_ack(lines, "State", state, required=False):
+            return False
+    if snapshot.get("unfinished"):
+        return False
+    return True if _matches_ack(dedicated["raw"], field, expected) else None
+
+
 def normalize_read_only_query(query: str) -> str:
     clean = query.strip().rstrip("\r\n")
     if not clean.endswith("?"):
@@ -576,15 +600,26 @@ class KitComClient:
 
     @staticmethod
     def _reset_input(handle: Any) -> None:
+        handle._rx_tail = bytearray()
+        handle._carried_line = ""
         reset = getattr(handle, "reset_input_buffer", None)
         if callable(reset):
             reset()
 
     def _read_lines(self, handle: Any, timeout_s: float | None = None) -> list[str]:
         deadline = time.monotonic() + float(timeout_s if timeout_s is not None else self.timeout_s)
-        buffer = bytearray()
+        # A timeout is not a delimiter. Keep the tail only on this open port.
+        buffer = handle._rx_tail
+        carried = bool(buffer)
+        handle._carried_line = ""
         lines: list[str] = []
-        while time.monotonic() < deadline:
+        # Finish at most the current line if bytes are already arriving.
+        # Never wait an extra timeout or delay a pending stop.
+        while True:
+            now = time.monotonic()
+            if now >= deadline and (not buffer or now >= deadline + 0.03
+                                    or _KITCOM_STOP_PENDING.is_set() or not getattr(handle, "in_waiting", 0)):
+                break
             chunk = handle.read(1)
             if not chunk:
                 time.sleep(0.01)
@@ -594,13 +629,20 @@ class KitComClient:
             byte = chunk[0]
             if byte in (10, 13):
                 if buffer:
-                    lines.append(buffer.decode("utf-8", "replace").strip())
+                    line = ("<overlong>" if len(buffer) > 4096
+                            else buffer.decode("utf-8", "replace").strip())
+                    # Bytes received before this request cannot acknowledge it.
+                    if carried:
+                        handle._carried_line = line
+                    elif line:
+                        lines.append(line)
+                    carried = False
                     buffer.clear()
                 continue
-            buffer.append(byte)
-        if buffer:
-            lines.append(buffer.decode("utf-8", "replace").strip())
-        return [line for line in lines if line]
+            # Keep one byte over the limit as a marker until the delimiter.
+            if len(buffer) <= 4096:
+                buffer.append(byte)
+        return lines
 
     def handshake(self, handle: Any) -> list[str]:
         self._reset_input(handle)
@@ -618,6 +660,7 @@ class KitComClient:
             "ok": bool(values),
             "query": normalized,
             "raw": lines,
+            **({"carried": handle._carried_line} if handle._carried_line else {}),
             "values": values,
         }
 
@@ -632,10 +675,20 @@ class KitComClient:
             "values": {},
             "ts": time.time(),
         }
+        prior_tail = bool(handle._rx_tail)
         for query in selected:
             result = self.query_on_open_handle(handle, query)
+            if result.get("carried"):
+                # Only standalone unsolicited CCI may span two questions.
+                # Never credit a draw begun before this snapshot / write.
+                match = re.fullmatch(r"CCI:([0-9]+(?:\.[0-9]+)?)", result["carried"])
+                if match and not prior_tail:
+                    result["values"].setdefault("cci", match.group(1))
+                prior_tail = False
             payload["queries"][query] = result
             payload["values"].update(result.get("values") or {})
+        if handle._rx_tail:
+            payload["unfinished"] = handle._rx_tail.decode("utf-8", "replace")
         # A late frame received during CCS? or an optional diagnostic must
         # never replace State? or CC?, or make a missing readback look valid.
         # CCI has no query of its own. Only accept it from the fast poll.
@@ -650,7 +703,10 @@ class KitComClient:
                 value = result["values"].get(key)
                 if field != "State" and not re.fullmatch(r"[0-9]{1,2}", value or ""):
                     continue
-                if value and _matches_ack(result["raw"], field, value):
+                if value and _matches_ack(result["raw"], field, value) and all(
+                    _matches_ack([item["carried"]], field, value, required=False)
+                    for item in payload["queries"].values() if item.get("carried")
+                ):
                     values[key] = value
             values.pop("cci", None)
             for query in KITCOM_CURRENT_SNAPSHOT_QUERIES:
@@ -675,7 +731,7 @@ class KitComClient:
         for line in lines:
             values.update(parse_response_values(line))
         if normalized in {"CAUOK", "CAUNOK"}:
-            acknowledged = _matches_ack(lines, "CAU", "1" if normalized == "CAUOK" else "0")
+            acknowledged = not handle._rx_tail and _matches_ack(lines, "CAU", "1" if normalized == "CAUOK" else "0")
         else:
             acknowledged = bool(lines)
         return {
@@ -718,7 +774,7 @@ class KitComClient:
             values.update(parse_response_values(line))
         field, target = normalized.split(":")
         return {
-            "ok": _matches_ack(lines, field, target),
+            "ok": not handle._rx_tail and _matches_ack(lines, field, target),
             "command": normalized,
             "raw": lines,
             "values": values,
@@ -764,8 +820,9 @@ class KitComStatusService:
         self._prepared_start_local = threading.local()
         self._last_success_ts: float | None = None
         self._last_error: str | None = None
-        self._slow_values: dict[str, Any] = {}
-        self._slow_values_ts: float = 0.0
+        # Per-query poll timestamp and reply. A missing optional reply consumes
+        # its turn without retaining the previous value or starving later fields.
+        self._diagnostics: dict[str, tuple[float, str | None]] = {}
 
     def _base_status(self) -> dict[str, Any]:
         now = time.time()
@@ -917,17 +974,26 @@ class KitComStatusService:
         handle = None
         try:
             handle = client._open()
-            # Evaluate the TTL inside the port lock, after earlier writes.
-            slow_due = not 0 <= time.time() - self._slow_values_ts < KITCOM_SLOW_SNAPSHOT_TTL_S
-            queries = list(KITCOM_CURRENT_SNAPSHOT_QUERIES)
-            if slow_due:
-                self._slow_values = {}
-                queries += KITCOM_SLOW_SNAPSHOT_QUERIES
             payload["connected"] = True
             payload["handshake_raw"] = client.handshake(handle)
+            # At 0.8 s per query the full diagnostic sweep adds 8 s to a
+            # 10 s control cycle, expiring the previous 15 s USB observation.
+            # Always poll all current fields. Budget only the optional tail,
+            # inside the serial lock and after any earlier mode change/reset.
+            now = time.time()
+            self._diagnostics = {
+                q: entry for q, entry in self._diagnostics.items()
+                if 0 <= now - entry[0] < KITCOM_SLOW_SNAPSHOT_TTL_S
+            }
+            slots = max(1, int(KITCOM_DIAGNOSTIC_BUDGET_S / self.timeout_s)) if self.timeout_s > 0 else 0
+            due = [q for q in KITCOM_SLOW_SNAPSHOT_QUERIES if q not in self._diagnostics][:slots]
+            queries = KITCOM_CURRENT_SNAPSHOT_QUERIES + due
             snapshot = client.snapshot_on_open_handle(handle, queries)
             # Time of the actual poll, excluding time queued for the serial lock.
             payload["ts"] = snapshot["ts"]
+            payload["actuation_generation"] = _KITCOM_ACTUATION_GENERATION
+            if "unfinished" in snapshot:
+                payload["unfinished"] = snapshot["unfinished"]
             payload["queries"] = snapshot["queries"]
             # The first measurements age while later queries are still on
             # the wire. Never label an overdue poll as a fresh USB reading.
@@ -939,22 +1005,30 @@ class KitComStatusService:
                 payload["last_error"] = self._last_error
                 return payload
             fresh_values = snapshot["values"] or {}
-            if slow_due and fresh_values:
-                slow_read = {key: value for key, value in fresh_values.items() if key in KITCOM_DIAGNOSTIC_FIELDS}
-                # Refresh only fields actually seen, and bound repeat attempts
-                # even if a particular firmware omits every optional field.
-                self._slow_values = slow_read
-                self._slow_values_ts = time.time()
-            # i valori diagnostici lenti (FM/BT/Initialized/Modbus/Error) restano
-            # validi fra un refresh e l'altro: fondili sotto i valori correnti.
-            payload["diagnostics_ts"] = self._slow_values_ts if self._slow_values else None
-            payload["values"] = {**self._slow_values, **fresh_values}
+            # A field may have expired while the USB port was busy. Never
+            # advance another field's age, nor cache State, CC, caps or CCI.
+            now = time.time()
+            cached = {
+                _snake_case(q.rstrip("?")): value for q, (stamp, value) in self._diagnostics.items()
+                if value is not None and 0 <= now - stamp < KITCOM_SLOW_SNAPSHOT_TTL_S
+            }
+            payload["values"] = {**cached, **fresh_values}
             payload["decoded"] = decode_kitcom_values(payload["values"])
             state_valid = kitcom_ev_connected(fresh_values.get("state")) is not None
             current = _parse_int_or_none(fresh_values.get("cc"))
-            payload["read_ok"] = state_valid and current is not None and 8 <= current <= 32
-            payload["ok"] = payload["read_ok"]
-            if payload["ok"]:
+            if state_valid and current is not None and 8 <= current <= 32:
+                for query in due:
+                    key = _snake_case(query.rstrip("?"))
+                    value = snapshot["queries"][query]["values"].get(key)
+                    self._diagnostics[query] = (snapshot["ts"], value)
+                payload["read_ok"] = payload["ok"] = True
+                # A post-write snapshot may carry the diagnostics as a group.
+                # Preserve the oldest field's age to avoid extending any TTL.
+                payload["diagnostics_ts"] = min(
+                    (stamp for stamp, value in self._diagnostics.values()
+                     if value is not None and 0 <= now - stamp < KITCOM_SLOW_SNAPSHOT_TTL_S),
+                    default=None,
+                )
                 self._last_success_ts = snapshot["ts"]
                 self._last_error = None
                 payload["last_successful_read_ts"] = self._last_success_ts
@@ -1045,11 +1119,36 @@ class KitComStatusService:
             # While active, a matching CC reply alone could be a serial echo.
             # Use the dedicated query, never a value merged from unrelated frames.
             field, target = planned_command.split(":")
-            active = any(payload[phase]["values"].get("state") in {"C", "E"} for phase in ("before", "after"))
+            active = any(payload[phase]["queries"]["State?"]["values"].get("state") in {"C", "E"}
+                         for phase in ("before", "after"))
             if payload["ok"] and active:
-                readback = payload["after"]["queries"][field + "?"]["raw"]
-                if not _matches_ack(readback, field, target):
-                    payload["ok"] = False
+                # Fail closed if a pending stop or serial error interrupts verification.
+                payload["ok"] = False
+                after = payload["after"]
+                confirmed = kitcom_current_readback(after, field, target)
+                if confirmed is None:
+                    # Preserve the first observation. Retry only the question,
+                    # under the original port lock and normal stop priority.
+                    query = field + "?"
+                    payload["readback_first"] = after["queries"][query]
+                    retry = client.query_on_open_handle(handle, query)
+                    after["queries"][query] = retry
+                    if handle._rx_tail:
+                        after["unfinished"] = handle._rx_tail.decode("utf-8", "replace")
+                    confirmed = kitcom_current_readback(after, field, target)
+                    if confirmed is True:
+                        # Do not refresh the age of the rest of the snapshot.
+                        key = _snake_case(field)
+                        after["values"][key] = retry["values"][key]
+                        if "cci" in retry["values"]:
+                            after["values"]["cci"] = retry["values"]["cci"]
+                        after["decoded"] = decode_kitcom_values(after["values"])
+                        after["ok"] = True
+                    elif confirmed is None and field == "CC" and after["values"].get("state") in {"C", "E"}:
+                        payload["readback_pending"] = True
+                        payload["actuation_generation"] = handle._actuation_generation
+                payload["ok"] = confirmed is True
+                if not payload["ok"]:
                     payload["warnings"].append(f"current readback not confirmed: expected {planned_command}")
             if payload["ok"]:
                 self._last_success_ts = time.time()
@@ -1291,8 +1390,7 @@ class KitComStatusService:
                 payload["ok"] = True
                 return payload
             if planned_commands not in (["CAUOK"], ["CAUNOK"]):
-                self._slow_values = {}
-                self._slow_values_ts = 0.0
+                self._diagnostics.clear()
             for command in planned_commands:
                 def admit_write() -> dict[str, Any] | None:
                     if command == "CAUOK" and prepared_start is not None:
@@ -1334,10 +1432,10 @@ class KitComStatusService:
                 # the port before the controller attempts a priority stop.
                 if payload["writes"][-1]["ok"]:
                     payload["after"] = client.snapshot_on_open_handle(handle, ["State?", "CC?"])
-                    active = payload["after"]["values"].get("state") in {"C", "E"}
-                    if active and prepared_start and not _matches_ack(
-                        payload["after"]["queries"]["CC?"]["raw"], "CC", str(prepared_start["amps"])
-                    ):
+                    active = payload["after"]["queries"]["State?"]["values"].get("state") in {"C", "E"}
+                    if active and prepared_start and kitcom_current_readback(
+                        payload["after"], "CC", str(prepared_start["amps"])
+                    ) is not True:
                         payload["writes"][-1]["ok"] = False
                         payload["warnings"].append("active CC differs from prepared start or is unconfirmed")
                     else:
@@ -1501,8 +1599,7 @@ class KitComStatusService:
             if dry_run:
                 payload["ok"] = True
                 return payload
-            self._slow_values = {}
-            self._slow_values_ts = 0.0
+            self._diagnostics.clear()
             result = client.write_reset_command_on_open_handle(handle)
             payload["writes"].append(result)
             if not result.get("response_seen"):

@@ -48,7 +48,7 @@ def configure_kitcom_admission(kitcom: KitComStatusService, smart: SmartControll
             connected=True, ev_connected=connected, charging=state in {"C", "E"},
             status=f"KitComState:{state}", setpoint_a=int(current),
             instant_current_a=actual_a, ev_power_w=actual_a * voltage if voltage else 0.0,
-            raw={"kitcom": {"ts": stamp, "values": {"cc": str(int(current))}}},
+            raw={"operational_source": "kitcom_usb", "kitcom": {"ts": stamp, "values": dict(values)}},
         )
 
     def admission(amps: int, command: str, before: dict[str, Any], *, start: bool = False) -> dict[str, Any] | None:

@@ -561,6 +561,13 @@ function updateKitcomFreshness(data) {
   $("kitcomAge")?.classList.toggle("unavailable", !fresh);
 }
 
+// The gateway discards the idle sample between setting CC and confirming
+// CAUOK. Keep measurements and controls unavailable until a real poll returns.
+function wallboxAuthorizationPending(control) {
+  return control?.ok === true && control.wallbox_operational === false
+    && control.target_reason === "actuation_in_progress" && control.safety_state === "cooldown";
+}
+
 function wallboxChargePresentation(control) {
   const wallbox = control && control.wallbox || {};
   const rawKitcom = wallbox.raw && wallbox.raw.kitcom || control && control.kitcom || {};
@@ -585,12 +592,14 @@ function wallboxChargePresentation(control) {
   const plugged = !operational ? null : connectedState ? true : ["A", "S"].includes(code) ? false
     : typeof wallbox.ev_connected === "boolean" ? wallbox.ev_connected : null;
   const unknownDraw = operational && !hasMeasurement;
-  const sessionLabel = !operational ? (stale && !rs485 ? "Lettura KitCom scaduta" : "Stato non disponibile") : measuredDraw
+  const authorizing = wallboxAuthorizationPending(control);
+  const sessionLabel = authorizing ? "Avvio in corso"
+    : !operational ? (stale && !rs485 ? "Lettura KitCom scaduta" : "Stato non disponibile") : measuredDraw
     ? `In carica${code ? ` · stato ${code}` : ""}`
     : unknownDraw && plugged === false ? "Auto non collegata · misura assente"
     : unknownDraw ? `Assorbimento non verificato${code ? ` (${code})` : ""}` : code ? kitcomStateLabel(code)
       : plugged === true ? "Auto collegata · in attesa" : plugged === false ? "Auto non collegata" : "Stato non confermato";
-  return { code, operational, charging, plugged, sessionLabel, activeState, hasMeasurement, unknownDraw, instant, powerW };
+  return { code, operational, authorizing, charging, plugged, sessionLabel, activeState, hasMeasurement, unknownDraw, instant, powerW };
 }
 
 function kitcomValuesFromControl(data) {
@@ -821,17 +830,17 @@ function applyButtonState() {
   }
 }
 
-function markWallboxOffline() {
+function clearWallboxReadings(authorizing = false) {
   syncManualSession(null);
   state.wallboxOperational = false;
   state.wallboxSetpoint = null;
   if (document.body) {
     document.body.classList.remove("is-charging", "is-online");
-    document.body.classList.add("is-offline");
+    document.body.classList.toggle("is-offline", !authorizing);
   }
   $("connectionPill").classList.remove("online");
-  setText("connectionText", "offline");
-  setText("heroSubtitle", "Wallbox non raggiungibile");
+  setText("connectionText", authorizing ? "in attesa" : "offline");
+  setText("heroSubtitle", authorizing ? "Attendo conferma dalla wallbox" : "Wallbox non raggiungibile");
   for (const id of ["heroBackend", "heroWallbox", "heroMode", "heroCurrent", "heroPower",
       "heroSetpoint", "instantCurrent", "ternaLive", "estimatedPower", "settingCurrent", "modeValue", "opsCurrent", "opsPower"]) {
     setText(id, "--");
@@ -843,7 +852,7 @@ function markWallboxOffline() {
 function updateOperationalWallbox(data) {
   updateKitcomFreshness(data);
   if (!data || data.ok === false) {
-    markWallboxOffline();
+    clearWallboxReadings();
     setText("heroSession", "Stato non disponibile");
     setText("chargeStatus", "Stato non disponibile");
     return;
@@ -859,7 +868,7 @@ function updateOperationalWallbox(data) {
   state.wallboxSetpoint = operational && state.kitcomFresh ? numberOrNull(wallbox.setpoint_a) : null;
 
   if (!operational) {
-    markWallboxOffline();
+    clearWallboxReadings(charge.authorizing);
     setText("heroSession", charge.sessionLabel);
     setText("chargeStatus", charge.sessionLabel);
     return;
@@ -953,7 +962,7 @@ function heroBannerPresentation(control) {
       control && control.error ? control.error : "Nessuna risposta dal Raspberry");
   }
   const wallbox = control.wallbox || {};
-  const { code, operational, plugged, charging, activeState, unknownDraw, instant, powerW } = wallboxChargePresentation(control);
+  const { code, operational, authorizing, plugged, charging, activeState, unknownDraw, instant, powerW } = wallboxChargePresentation(control);
   const reason = control.target_reason || (control.decision && control.decision.reason) || "";
   const safety = control.safety_state || "ok";
   const mode = control.effective_mode || control.mode;
@@ -998,6 +1007,9 @@ function heroBannerPresentation(control) {
       "Manca la misura locale. Controlla la corrente sulla wallbox.");
     return result("idle", charging ? "Pausa richiesta · arresto in corso" : "Ricarica in pausa",
       "La ripartenza automatica è sospesa. Premi Raspi Auto per riprendere; le protezioni restano attive.");
+  }
+  if (authorizing) {
+    return result("warn", "Avvio in corso", "Attendo la conferma locale dello stato di ricarica.");
   }
   if (!operational && kitcomFreshness(control).stale) {
     return result("warn", "Lettura KitCom scaduta",
@@ -1158,7 +1170,8 @@ function updateSmartControl(data) {
   setText("smartDryRun", data.autopilot_dry_run ? "on" : "off");
   setText("smartBackend", data.actuation_backend || config.actuation_backend || "--");
   setText("smartKitcomCommand", data.kitcom_current_command || config.kitcom_current_command || "--");
-  updateKitcomCurrent({ ok: Object.keys(kitcomValues).length > 0, values: kitcomValues });
+  updateKitcomCurrent({ ok: Object.keys(kitcomValues).length > 0, values: kitcomValues },
+    wallboxAuthorizationPending(data));
   setText("smartEsphome", data.esphome_host ? `${data.esphome_host}:${data.esphome_port || 6053}` : "--");
   setText("smartGrid", `${grid} W`);
   setText("smartL1", `${l1Current} / ${l1Power}`);
@@ -1194,9 +1207,9 @@ function updateSmartControl(data) {
     wallboxChargePresentation(data).unknownDraw);
 }
 
-function updateKitcomCurrent(data) {
+function updateKitcomCurrent(data, authorizing = false) {
   if (!data || data.ok === false) {
-    setText("kitcomUsbState", data && data.last_error ? "errore" : "offline");
+    setText("kitcomUsbState", authorizing ? "Avvio in corso" : data && data.last_error ? "errore" : "offline");
     setText("kitcomCc", "--");
     setText("kitcomCcs", "--");
     setText("kitcomCcel", "--");

@@ -214,6 +214,40 @@ context.document = {
   },
 };
 context.drawGauge = () => {};
+test("CC to CAUOK gap shows progress without claiming a link, draw or available start", () => {
+  const data = Object.assign(base(), {
+    wallbox_operational: false, wallbox_operational_source: "none", kitcom_stale: true,
+    kitcom_age_s: null, target_reason: "actuation_in_progress", safety_state: "cooldown",
+    wallbox: {connected: false, charging: false},
+  });
+  context.updateSmartControl(withKitcom("E", 16));
+  const buttons = ["startBtn", "applyCurrentBtn", "stopBtn"].map(id => ({ id }));
+  const original = context.document.querySelectorAll;
+  context.document.querySelectorAll = selector => selector === "button" ? buttons : [];
+  try {
+    context.updateSmartControl(data);
+    context.updateHeroBanner(data);
+    assert.deepEqual(buttons.map(b => b.disabled), [true, true, false]);
+    for (const id of ["heroSession", "chargeStatus", "opsWallboxState", "kitcomUsbState", "hbHead"]) {
+      assert.equal(nodes.get(id).textContent, "Avvio in corso", id);
+    }
+    for (const id of ["instantCurrent", "heroPower", "heroSetpoint", "kitcomCc"]) {
+      assert.equal(nodes.get(id).textContent, "--", id);
+    }
+    assert.equal(nodes.get("connectionText").textContent, "in attesa");
+    for (const cls of ["is-charging", "is-online", "is-offline"]) {
+      assert.equal(context.document.body.classList.contains(cls), false, cls);
+    }
+    assert.equal(banner({...data, safety_state: "hard_limit"}).cls, "bad");
+    assert.equal(banner({...data, safety_state: "sensor_stale"}).cls, "bad");
+    Object.assign(data, {target_reason: "wallbox_offline", safety_state: "offline"});
+    context.updateSmartControl(data);
+    assert.equal(nodes.get("connectionText").textContent, "offline");
+    assert.equal(banner(data).headText, "Stato wallbox non disponibile");
+  } finally {
+    context.document.querySelectorAll = original;
+  }
+});
 test("rendered C removes charging animation and labels in every operational panel", () => {
   context.updateOperationalWallbox(withKitcom("E", 16));
   assert.equal(context.document.body.classList.contains("is-charging"), true);

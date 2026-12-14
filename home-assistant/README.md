@@ -71,6 +71,8 @@ Per fornire al gateway il SOC dell’auto o dati FV configura **sul Raspberry** 
 }
 ```
 
+Per `pv_battery_power_w` usa watt positivi in scarica. Se hai dati separati per i singoli pacchi, puoi [mappare gli avvisi di un massimo di quattro pacchi](../docs/SMART_CONTROL.md#optional-battery-pack-signals). Prima di attivare il controllo verifica che le soglie fisse del 35% per l’accumulo e di 3,00 V per la cella siano adatte al tuo sistema. La stima del contributo dell’inverter presuppone che sia ripartito in modo uniforme sulle tre fasi.
+
 Adatta gli ID e ometti le voci non disponibili. Usa percentuali 0–100, potenze in W e un timestamp ISO 8601 con fuso orario per l’aggiornamento dell’auto. Per abilitare l’automatico segui la [guida al controllo](../docs/SMART_CONTROL.md). Evita di rimappare come ingressi i sensori `evcharge_*` generati dal package, per non riciclare misure vecchie.
 
 ## Bilancio facoltativo

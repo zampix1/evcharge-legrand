@@ -23,7 +23,9 @@ Monitor mode reads KitCom even without an SDM. During commissioned operation the
 
 A station sample is usable for up to 15 seconds. The controller publishes the post-write observation as soon as the station responds. It discards earlier polls after a write or Stop. An acknowledged limit can bridge a poll in progress for up to 15 seconds and expires on a later write attempt. Subtracting existing vehicle load from projected demand requires actual measurements after the write completes.
 
-Slow diagnostic queries run separately at ten-minute intervals. Optional RS485 diagnostics can be reused for 30 seconds while USB works. A USB failure triggers a fresh RS485 read if one was not already made in the same cycle. The operational age limit applies independently to each source. See [status fields](KITCOM_USB.md#reading-state).
+Each USB poll asks for `State?`, `CC?`, `CCS?` and `CCEl?`. The driver spreads optional diagnostics across polls, starting with `Error?`. The nominal 0.8-second budget allows one extra query per poll at the default timeout. Each diagnostic expires independently after ten minutes. Expect gaps while the cache fills. Diagnostics cannot refresh state, current or limits.
+
+Optional RS485 diagnostics can be reused for 30 seconds while USB works. A USB failure triggers a fresh RS485 read if one was not already made in the same cycle. The operational age limit applies independently to each source. See [status fields](KITCOM_USB.md#reading-state).
 
 ## Electrical inputs
 
@@ -45,9 +47,43 @@ The watchdog's age ceiling applies to meter samples independently of station fre
 
 The controller checks site limits, measured load and projected additional draw before starting or increasing current. It checks again at the serial boundary. During a loss of electrical telemetry the controller can request STOP. Recovery needs fresh measurements and stable headroom after the lockout. In Auto a new start is possible when the charging policy also permits it. Manual operation can require a new explicit request. A gateway outage removes this software supervision.
 
-### Why grid import can stay below the target
+### Tracking grid import
 
-The target applies to the whole site. While charging, the controller adds the remaining grid margin to the vehicle's measured power, divides by voltage and rounds down to whole amps. It compares that result to the **requested** limit. The vehicle may draw less than that limit. A proposed change smaller than `min_change_delta_a` is ignored to avoid oscillation. The decision then reports `delta_below_threshold`. Check `target_amps_raw`, `automatic_current_ceiling_a` and `ev_draw_credit_fresh` in the full decision details to distinguish this from a constrained increase.
+The target applies to net SDM import across all three phases. The initial calculation adds the remaining grid margin to measured EV power, divides by L1 voltage and rounds down to whole amps. The vehicle may draw less current (`CCI`) than the station offers (`CC`). Small changes normally fall below `min_change_delta_a`.
+
+In `raspi_auto` with grid charging enabled or SOC boost active, the controller can trim `CC` in 1 A steps near a positive grid target. This requires ESPHome meter data and measured draw in KitCom USB state C or E. Manual control and renewable completion use their own policies.
+
+- A 1 A increase needs two observations with the same limit and target. Every critical SDM timestamp and the KitCom timestamp must advance after the last write attempt. Refreshing the dashboard cannot advance these readings.
+- The grid margin must cover 1 A at the measured L1 voltage plus 50 W. The controller checks projected load at the full proposed limit, station and cable limits, L1 constraints and restart delays. It checks headroom again just before writing.
+- After a step, measured EV current must rise by at least 0.25 A from the last pre-write reading before another increase. A household load switching off cannot confirm that response. If import exceeds the target, the controller can reduce the limit based on the excess watts.
+
+Check `grid_margin_w` and `grid_tracking` in `decision.details` for the remaining margin and the reason for holding or trimming. Compare `target_amps_raw`, `automatic_current_ceiling_a` and `ev_draw_credit_fresh` if import stays below target. Whole-amp steps, vehicle demand or a tighter phase limit can leave unused capacity.
+
+### Loss of three-phase inverter support
+
+The controller can reserve headroom for a sudden loss of inverter output. **Before enabling control** at a site with an inverter, verify that it supplies roughly balanced power across three phases. For battery systems, check that the fixed thresholds below suit the battery chemistry and model. Verify sensor units and polarity. These software estimates cannot replace battery or electrical protection.
+
+- A reported home battery SOC at or below 35% or a recent [pack warning](#optional-battery-pack-signals) triggers the reserve calculation. This threshold is independent of the adjustable battery start threshold and the vehicle SOC target.
+- With no warning, SOC above 35% reported within 24 hours and an online inverter report within 180 seconds, the controller relies on reactive protection.
+- When battery status is uncertain, the reserve calculation requires recent positive discharge or at least 1,200 W of estimated export per phase.
+
+The estimate uses the larger of two indications of support per phase.
+
+- The larger measured export on L2 or L3. If either phase reading is unavailable or stale, the estimate uses the positive part of `(L1 power − total power) / 2`.
+- One third of battery discharge power, using data at most 30 seconds old. Battery charging adds no headroom.
+
+For estimated support of Q watts per phase, the controller adds 3 × Q to net import, Q to L1 power and Q divided by L1 voltage to L1 current. The tightest projected limit applies. Only fresh, measured EV draw after the latest write attempt counts toward existing load. Phase imbalance and local consumption can hide part of the loss. Solar generation and readings from different scans can also make the estimate conservative.
+
+| Decision reason | Meaning |
+| --- | --- |
+| `compensation_loss_reduce` | Lower the live current without starting a session. A failed reduction triggers a Stop request |
+| `compensation_loss_stop` | Request Stop when the minimum current cannot fit, feedback is insufficient for a safe reduction or the watchdog detects a loss under load |
+| `compensation_waiting_feedback` | Wait for fresh measurements after a current change |
+| `compensation_waiting_headroom` | Hold automatic restart until projected headroom covers the minimum |
+
+At any SOC the watchdog can request Stop between control cycles. It looks for a rise of at least 1,200 W in total or L1 power that reaches the corresponding soft limit, together with a fall in discharge of at least 1,200 W or in measured phase export of at least 400 W. A projected hard overload with a pack warning or insufficient feedback can also trigger Stop.
+
+These checks also apply during grid boost and manual charging. Actual hard limits and stale meter data take priority. Inspect `compensation_reason`, `compensation_loss_w`, `compensation_ceiling_a` and `compensation_hard_exposed` in the full decision details when the reserve applies. Software cannot guarantee that load will fall before a supply trip.
 
 ## Optional data from Home Assistant
 
@@ -59,6 +95,17 @@ Set `HA_URL`, `HA_TOKEN` and `EVCHARGE_HA_ENTITIES` in the root-owned environmen
 - `energy` maps HA recorder statistics in kWh. Supported keys are `pv_kwh`, `import_kwh`, `export_kwh`, `wallbox_kwh`, `battery_charge_kwh` and `battery_discharge_kwh`.
 
 Each value is a single HA sensor or binary sensor ID. An unreadable or invalid mapping selects monitoring. Without vehicle data there is no SOC boost. Without valid inverter availability and battery SOC, battery assistance is withheld. Signed SDM surplus remains usable. Chart inputs never authorize charging.
+
+### Optional battery pack signals
+
+Map each available input explicitly under `sensors`. Replace the pack number `1` with `2`, `3` or `4` for additional packs. The controller does not infer entity names. Any one mapped warning reported within 24 hours can restrict charging even if aggregate SOC is high.
+
+| Mapping key | Numeric warning condition |
+| --- | --- |
+| `pv_pack_1_soc_pct` | Pack SOC is 0% |
+| `pv_pack_1_min_cell_v` | Minimum cell voltage is 0 to 3.00 V inclusive |
+| `pv_pack_1_warning_flags` | Warning flags are greater than zero |
+| `pv_pack_1_protect_flags` | Protection flags are greater than zero |
 
 ## SOC settings
 

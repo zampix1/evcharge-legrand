@@ -1,5 +1,18 @@
 # Release notes
 
+## v0.1.0-beta.5 · 2026-12-15
+
+- **Grid charging** can approach the configured import target in 1 A steps. The controller checks fresh meter and KitCom readings, waits for a measured vehicle response and rechecks headroom before writing. Site limits still take precedence over the target.
+- **Loss of inverter support** can trigger a current reduction, a Stop request or a delayed restart. The signed SDM readings remain authoritative. Optional battery data can restrict charging even when the aggregate SOC looks healthy.
+- **KitCom USB** handles split replies, spreads slow diagnostics across polls and can reconcile a missing current confirmation on the next independent reading. The original response remains available. A late reading never retries a write or starts a session.
+- **Dashboard and Home Assistant** show “Avvio in corso” while the station confirms a start. Current and power stay unknown until a fresh reading arrives.
+
+### Upgrading
+
+Update the gateway, bundled dashboard and optional [Home Assistant package](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.5/home-assistant/README.md) together. Reload the browser. Existing sensor maps remain valid. Review the [inverter assumptions and optional pack inputs](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.5/docs/SMART_CONTROL.md#loss-of-three-phase-inverter-support) before enabling control. The reserve estimate assumes balanced three-phase inverter output and a single-phase L1 charger. Missing battery data can lead to more conservative charging.
+
+The [regression suite](https://github.com/zampix1/evcharge-legrand/blob/v0.1.0-beta.5/docs/VALIDATION.md) uses simulated devices and isolated services. Physical response times, ARM64 commissioning and live Home Assistant integration still require field testing.
+
 ## v0.1.0-beta.4 · 2026-12-12
 
 The gateway now refreshes KitCom on each eligible cycle and publishes the station's readback immediately after a current change. A late poll can no longer replace the new reading or revive the previous session after Stop.

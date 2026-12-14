@@ -20,7 +20,7 @@ Use a protected connection and authenticate all requests as described in [SECURI
 
 Use the compact cached response for routine polling. Avoid simultaneous direct serial queries. Report an active session only when local measurements support that interpretation. State B with a nonzero setpoint and no current is waiting.
 
-Both control status routes read the controller's latest observation without serial I/O. They include these fields in beta.4.
+Both control status routes read the controller's latest observation without serial I/O.
 
 | Field | Interpretation |
 | --- | --- |
@@ -30,6 +30,8 @@ Both control status routes read the controller's latest observation without seri
 | `authorization_uncertain` | The controller attempted to authorize a start and is still waiting for a confirmed withdrawal after an ambiguous response |
 
 Read `wallbox_operational_source` with these fields. A recent RS485 sample cannot make stale USB data fresh. The health endpoint evaluates only the selected source. Treat a null current as unavailable. Zero indicates a measured zero. A USB setpoint is a limit, even when it matches the last command exactly.
+
+During a start, the controller discards the old idle sample before authorizing charging. For up to 15 seconds, `decision.reason` can show `actuation_in_progress` while that sample is missing. This grants no permission to increase current. If communication fails, `wallbox_offline` leaves the physical load unknown. Check an independent meter before assuming the vehicle has stopped.
 
 ## Requests that change operation
 
@@ -59,7 +61,17 @@ A rejected configuration or invalid input returns a client error. A rejected gua
 
 The gateway requires an explicit `CAU:1` for authorization and `CAU:0` for withdrawal. A command echo, unrelated telemetry, a refusal or contradictory values cannot confirm either operation. A current write requires the requested current field and exact amp value. The driver accepts both `CC:8` and `CC:08` for 8 A.
 
-While the station is active, the driver checks the current limit again with a separate query. In standby state B a prepared limit can still read as the previous value until authorization. If the authorization reply also reports a current limit, it must agree with the prepared value.
+The driver joins fragments on the same open port until it sees CR or LF. A line that began before a query cannot confirm its reply. A measured current (`CCI`) must originate in the current poll.
+
+### Live current changes
+
+1. After an acknowledged write during active charging, the driver checks the requested limit with `CC?`. If the value is missing it saves the first reply in `readback_first` and repeats the query once. It never repeats the write for verification. A refusal, error or conflicting value blocks recovery. Stop retains priority.
+2. If both queries lack the value, the controller can still confirm its own live adjustment on the next independent USB poll. That poll must complete within 15 seconds of command completion, show state C or E and confirm the exact limit in the dedicated reply. An intervening write or Stop invalidates the pending check. Direct `/api/kitcom/current/set` requests have no pending check.
+3. On late confirmation, full control status records the original error, HTTP status and timestamps in `last_command.late_readback`. The log event is `kitcom_current_confirmed_late`. The original HTTP response stands. Check actual draw separately.
+
+### Start and stop
+
+In standby state B a prepared limit can still read as the previous value until authorization. If the authorization reply also reports a current limit, it must agree with the prepared value.
 
 A missing or contradictory acknowledgement after transmitting an authorization request triggers an immediate withdrawal attempt. This also applies if the station enters an active state and its dedicated current reply fails to confirm the prepared target. The supervisor retries an unconfirmed withdrawal and blocks further starts and increases while it is pending.
 

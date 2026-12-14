@@ -115,6 +115,19 @@ class PublicHomeAssistantTests(unittest.TestCase):
         self.assertNotIn("setpoint_a", session)
         self.assertNotIn("ev_charging", session)
 
+    def test_pending_authorization_changes_only_session_label(self):
+        attrs = self.package["rest"][0]["sensor"][0]["json_attributes"]
+        self.assertTrue({"wallbox_operational", "target_reason", "safety_state"} <= set(attrs))
+        signals = {item["unique_id"]: item for item in self.package["template"][0]["sensor"]}
+        session = signals["evcharge_session"]["state"]
+        prompt = session[:session.index("Avvio in corso")]
+        self.assertIn("state_attr(g, 'wallbox_operational') is false", prompt)
+        self.assertIn("and state_attr(g, 'target_reason') == 'actuation_in_progress'", prompt)
+        self.assertIn("and state_attr(g, 'safety_state') == 'cooldown'", prompt)
+        self.assertNotIn("Lettura wallbox non aggiornata", prompt)
+        for key in ("evcharge_current", "evcharge_power"):
+            self.assertNotIn("actuation_in_progress", str(signals[key]))
+
     def test_local_readings_and_manual_start_require_current_telemetry(self):
         attrs = self.package["rest"][0]["sensor"][0]["json_attributes"]
         self.assertTrue({"kitcom_age_s", "kitcom_stale", "rs485_age_s"} <= set(attrs))

@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 
 from evcharge_kitcom import (
     KITCOM_DIAGNOSTIC_FIELDS, KITCOM_MAX_AGE_S, KITCOM_SLOW_SNAPSHOT_TTL_S,
-    decode_kitcom_values, kitcom_ev_connected,
+    decode_kitcom_values, kitcom_current_readback, kitcom_ev_connected,
 )
 
 
@@ -36,6 +36,9 @@ SENSOR_CLOCK_SKEW_S = 2.0
 # The physical Modbus sweep is about 5.25 s. Allow one delayed sweep without
 # turning ordinary sampling jitter into repeated three-minute charge pauses.
 SAFETY_SENSOR_MAX_AGE_S = 15.0
+# Require a full extra ampere plus a little room for measurement jitter.
+GRID_STEP_RESERVE_W = 50.0
+GRID_STEP_RESPONSE_A = 0.25
 # Recycle a native-API session that stays open but stops delivering physical
 # measurements. This does not extend the independent 15-second electrical guard.
 ESPHOME_RECONNECT_STALE_S = 30.0
@@ -47,6 +50,12 @@ EV_SOC_BOOST_MAX_AGE_S = 45 * 60.0
 # the live SDM still governs every increase and any grid-import reduction.
 PV_BATTERY_SOC_MAX_AGE_S = 24 * 60 * 60.0
 PV_INVERTER_CONNECTION_MAX_AGE_S = 180.0
+# Early warning for a balanced three-phase inverter. These signals
+# may shrink a budget, never add watts to the SDM reading for charging.
+BATTERY_RESERVE_GUARD_PCT = 35.0
+BATTERY_CELL_GUARD_V = 3.0
+BATTERY_POWER_MAX_AGE_S = 30.0
+COMPENSATION_STEP_W = 1200.0
 RENEWABLE_PROBE_BACKOFF_S = 180.0
 
 SOLAR_FOLLOW_STATE_ENTITIES = {
@@ -254,6 +263,7 @@ class SensorSnapshot:
     pv_power_w: float | None = None
     pv_battery_soc_pct: float | None = None
     pv_battery_power_w: float | None = None
+    pv_battery_warning: str | None = None
     pv_inverter_connected: bool | None = None
     ev_plugged: bool | None = None
     ev_charging: bool | None = None
@@ -344,6 +354,21 @@ class WallboxSnapshot:
         }})
 
 
+@dataclass(frozen=True)
+class GridSample:
+    pilot_a: int
+    draw_a: float
+    target_w: float
+    boost: bool
+    stamps: tuple[float, ...]
+
+    @classmethod
+    def capture(cls, sensors: SensorSnapshot, wallbox: WallboxSnapshot, target_w: float, boost: bool) -> GridSample:
+        stamps = tuple(sensors.measurement_ts(key) for key in CRITICAL_SENSOR_FIELDS)
+        return cls(wallbox.setpoint_a, wallbox.instant_current_a, target_w, boost,
+                   (*stamps, float(wallbox.raw["kitcom"]["ts"])))
+
+
 @dataclass
 class ControlRuntime:
     now: float = 0.0
@@ -361,6 +386,8 @@ class ControlRuntime:
     restart_block_reason: str | None = None
     last_current_attempt_ts: float | None = None
     renewable_probe_backoff_remaining_s: float = 0.0
+    previous_grid_sample: GridSample | None = None
+    last_grid_step: GridSample | None = None
 
 
 @dataclass(frozen=True)
@@ -415,6 +442,18 @@ class MockProvider:
 class HAProvider:
     source = "ha"
     EV_SOC_UPDATED_ENTITY = "sensor.vehicle_last_updated_at"
+    # Fault status is a bitfield containing normal operating states too.
+    # Use only explicit warnings, protections, low cells and empty packs.
+    PACK_SIGNALS = {
+        f"pv_pack_{i}_{name}": signal
+        for i in range(1, 5)
+        for name, signal in (
+            ("soc_pct", "empty"),
+            ("min_cell_v", "low_cell"),
+            ("warning_flags", "flags"),
+            ("protect_flags", "flags"),
+        )
+    }
 
     ENTITY_MAP = {
         "sensor.sdm630_l1_voltage": "l1_voltage_v",
@@ -474,8 +513,9 @@ class HAProvider:
                 continue
             if entity_id not in self.ENTITY_MAP:
                 continue
-            raw[entity_id] = item
             field_name = self.ENTITY_MAP[entity_id]
+            raw[entity_id] = item
+            signal = self.PACK_SIGNALS.get(field_name)
             # last_reported also advances for identical values. Neither a fresh
             # SOC nor the HTTP request time may refresh electrical measurements.
             stamp = None
@@ -484,6 +524,14 @@ class HAProvider:
                 if candidate is not None and 0 < candidate <= received_at + SENSOR_CLOCK_SKEW_S:
                     stamp = candidate
                     break
+            if signal:
+                v = _number(item.get("state"))
+                if (v is not None and stamp is not None and 0 <= received_at - stamp <= PV_BATTERY_SOC_MAX_AGE_S
+                        and ((signal == "low_cell" and 0 <= v <= BATTERY_CELL_GUARD_V)
+                             or (signal == "empty" and v == 0) or (signal == "flags" and v > 0))):
+                    values["pv_battery_warning"] = field_name
+                    field_ts["pv_battery_warning"] = stamp
+                continue
             field_ts[field_name] = stamp
             if (field_name.startswith("ev_") and field_name != "ev_soc_pct") or field_name == "pv_inverter_connected":
                 values[field_name] = _bool_state(item.get("state"))
@@ -523,7 +571,8 @@ def read_entity_mapping(path: str | None) -> dict[str, dict[str, str]]:
     mapping = json.loads(Path(path).read_text(encoding="utf-8"))
     allowed = {
         "sensors": {"ev_soc_pct", "ev_soc_updated_at", "ev_charging", "ev_plugged",
-                    "pv_power_w", "pv_battery_soc_pct", "pv_battery_power_w", "pv_inverter_connected"},
+                    "pv_power_w", "pv_battery_soc_pct", "pv_battery_power_w", "pv_inverter_connected",
+                    *HAProvider.PACK_SIGNALS},
         "power": set(SOLAR_FOLLOW_STATE_ENTITIES),
         "energy": set(ENERGY_DAILY_STATISTICS),
     }
@@ -879,8 +928,8 @@ def sensor_snapshot_from_mapping(data: dict[str, Any], source: str, config: Cont
         "import_total_w": number("import_total_w", "import_power_w"),
         "export_total_w": number("export_total_w", "export_power_w"),
         "pv_power_w": _number(data.get("pv_power_w") or data.get("pv_w")),
-        "pv_battery_soc_pct": _number(data.get("pv_battery_soc_pct") or data.get("pv_battery_soc") or data.get("battery_soc_pct")),
-        "pv_battery_power_w": _number(data.get("pv_battery_power_w") or data.get("pv_battery_power")),
+        "pv_battery_soc_pct": number("pv_battery_soc_pct", "pv_battery_soc", "battery_soc_pct"),
+        "pv_battery_power_w": number("pv_battery_power_w", "pv_battery_power"),
         "pv_inverter_connected": _bool_state(data.get("pv_inverter_connected")),
         "ev_plugged": _bool_state(data.get("ev_plugged")),
         "ev_charging": _bool_state(data.get("ev_charging")),
@@ -959,20 +1008,27 @@ class ProviderChain:
             "pv_power_w",
             "pv_battery_soc_pct",
             "pv_battery_power_w",
+            "pv_battery_warning",
             "pv_inverter_connected",
         )
         if ha_snapshot is None:
             ha_snapshot = self._read_ha_snapshot(config, remaining_providers)
         if ha_snapshot is not None:
             if ha_snapshot.ok:
+                # Atomic native providers have only ts. Adding an older HA
+                # value must not inherit that (possibly much newer) timestamp.
+                if not selected.field_ts:
+                    selected.field_ts = {name: selected.ts for name in (
+                        *CRITICAL_SENSOR_FIELDS, "l2_power_w", "l3_power_w", "import_total_w",
+                        "export_total_w", *optional_fields) if getattr(selected, name) is not None}
                 for field_name in optional_fields:
                     if getattr(selected, field_name) is None and getattr(ha_snapshot, field_name) is not None:
                         setattr(selected, field_name, getattr(ha_snapshot, field_name))
-                        if selected.field_ts and field_name in {"ev_soc_pct", "pv_battery_soc_pct", "pv_inverter_connected"}:
-                            selected.field_ts[field_name] = (
-                                ha_snapshot.measurement_ts(field_name) if field_name in ha_snapshot.field_ts
-                                else _number(ha_snapshot.ts)
-                            )
+                        selected.field_ts[field_name] = (
+                            ha_snapshot.measurement_ts(field_name)
+                            if field_name in ha_snapshot.field_ts or field_name in {"pv_battery_power_w", "pv_battery_warning"}
+                            else _number(ha_snapshot.ts)
+                        )
                 selected.raw.setdefault("_merged_optional_source", "ha")
             else:
                 self.last_errors[ha_snapshot.source] = ha_snapshot.error or "optional HA merge unavailable"
@@ -1080,6 +1136,10 @@ def _kitcom_values_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
 def _kitcom_current_from_last_command(last_command: dict[str, Any] | None) -> int | None:
     if not isinstance(last_command, dict) or last_command.get("backend") != "kitcom_usb" or last_command.get("ok") is not True:
         return None
+    if last_command.get("late_readback"):
+        # A reconciled outcome is diagnostic only. The later poll stands on
+        # its own freshness and must never turn into a second cached source.
+        return None
     if last_command.get("started_via") == "kitcom_cauok":
         # While idle, CC? may still show the old limit after a valid CC ACK.
         # Once authorized, only the post-CAUOK observation confirms active CC.
@@ -1160,31 +1220,110 @@ def renewable_completion_active(config: ControlConfig, sensors: SensorSnapshot, 
     )
 
 
+@dataclass(frozen=True)
+class CompensationReserve:
+    reason: str
+    loss_w: float
+    l1_loss_w: float
+    headroom_a: float
+    hard_exposed: bool
+
+    def ceiling(self, credit_a: float) -> int:
+        return math.floor(credit_a + self.headroom_a)
+
+
+def _recent(sensor: SensorSnapshot, name: str, now: float, limit: float) -> bool:
+    stamp = sensor.measurement_ts(name)
+    return stamp is not None and stamp > 0 and 0 <= now - stamp <= limit
+
+
+def _phase_support(sensor: SensorSnapshot, now: float) -> float:
+    """Estimate per-phase support from raw SDM exports, independently of total."""
+    l2, l3 = _number(sensor.l2_power_w), _number(sensor.l3_power_w)
+    if (l2 is not None and l3 is not None
+            and all(_recent(sensor, name, now, SAFETY_SENSOR_MAX_AGE_S)
+                    for name in ("l2_power_w", "l3_power_w"))):
+        # Do not discard these observations if the separately read total
+        # still belongs to the preceding Modbus scan.
+        return max(0.0, -l2, -l3)
+    # Even without individual L2/L3 readings, their signed sum is known.
+    return max(0.0, (sensor.l1_power_w - sensor.grid_total_w) / 2)
+
+
+def compensation_reserve(config: ControlConfig, sensor: SensorSnapshot,
+                         now: float) -> CompensationReserve | None:
+    """Reserve room for loss of a balanced three-phase inverter, never for a gain.
+
+    Called after the electrical freshness check. DC discharge and phase exports
+    are two indications of the same support, not independent power sources.
+    Neither can establish an exact AC contribution or guarantee its symmetry.
+    """
+    soc = _number(sensor.pv_battery_soc_pct)
+    if sensor.pv_battery_warning and _recent(sensor, "pv_battery_warning", now, PV_BATTERY_SOC_MAX_AGE_S):
+        reason = sensor.pv_battery_warning
+    elif soc is not None and 0 <= soc <= BATTERY_RESERVE_GUARD_PCT:
+        reason = "battery_reserve"
+    elif (soc is not None and BATTERY_RESERVE_GUARD_PCT < soc <= 100
+          and _recent(sensor, "pv_battery_soc_pct", now, PV_BATTERY_SOC_MAX_AGE_S)
+          and sensor.pv_inverter_connected is True
+          and _recent(sensor, "pv_inverter_connected", now, PV_INVERTER_CONNECTION_MAX_AGE_S)):
+        return None
+    else:
+        reason = "battery_unconfirmed"
+    discharge = (max(0.0, _number(sensor.pv_battery_power_w) or 0.0)
+                 if _recent(sensor, "pv_battery_power_w", now, BATTERY_POWER_MAX_AGE_S) else 0.0)
+    exported = _phase_support(sensor, now)
+    if reason == "battery_unconfirmed" and not discharge and exported < COMPENSATION_STEP_W:
+        # HA may be offline. Small phase imbalances alone are not evidence
+        # of a large discharge. Keep the existing SDM grid policy in that case.
+        return None
+    phase = max(discharge / 3, exported)
+    if not phase:
+        return None
+    voltage = sensor.l1_voltage_v
+    grid = sensor.grid_total_w + 3 * phase
+    l1 = sensor.l1_power_w + phase
+    current = sensor.l1_current_a + phase / voltage
+    # Preserve the strict hard comparisons even with misordered soft limits.
+    headroom = min(
+        (min(config.contract_soft_w, config.contract_hard_w - 1) - grid) / voltage,
+        (min(config.l1_power_soft_w, config.l1_power_hard_w - 1) - l1) / voltage,
+        min(config.l1_current_soft_a, config.l1_current_hard_a - 0.01) - current,
+    )
+    return CompensationReserve(reason, 3 * phase, phase, headroom,
+                               grid >= config.contract_hard_w or l1 >= config.l1_power_hard_w
+                               or current >= config.l1_current_hard_a)
+
+
+def _draw_credit(config: ControlConfig, sensors: SensorSnapshot, wallbox: WallboxSnapshot,
+                 now: float, last_write: float, current_setpoint: int) -> float | None:
+    """Only credit measured EV load after the last attempted pilot change."""
+    voltage = sensors.l1_voltage_v or config.voltage_default
+    raw = wallbox.raw if isinstance(wallbox.raw, dict) else {}
+    channel = "rs485" if raw.get("operational_source") == "rs485_modbus" else "kitcom"
+    observation = raw.get(channel) if isinstance(raw.get(channel), dict) else {}
+    observed_at = _number(observation.get("ts"))
+    actual_a, actual_w = _number(wallbox.instant_current_a), _number(wallbox.ev_power_w)
+    fresh_draw = bool(
+        wallbox.connected and wallbox.charging
+        and observation.get("ok") is not False
+        and observed_at is not None and observed_at > last_write
+        and 0 <= now - observed_at <= min(config.sensor_stale_s, SAFETY_SENSOR_MAX_AGE_S)
+        and all((sensors.measurement_ts(name) or 0) > last_write for name in CRITICAL_SENSOR_FIELDS)
+        and actual_a is not None and actual_a >= 0 and actual_w is not None and actual_w >= 0
+    )
+    return min(actual_a, actual_w / voltage, current_setpoint) if fresh_draw else None
+
+
 def automatic_current_ceiling(
     config: ControlConfig, sensors: SensorSnapshot, wallbox: WallboxSnapshot,
     runtime: ControlRuntime, current_setpoint: int,
 ) -> tuple[int, dict[str, Any]]:
-    """Bound an automatic increase before proposing it to the wire guard.
-
-    Never infer actual draw from the advertised pilot limit. In particular,
-    all load measurements must follow the last attempted current write before
-    the existing EV load can be subtracted from the projected new demand.
-    The final serial admission independently rechecks the latest measurements.
-    """
+    """Bound an automatic increase before proposing it to the wire guard."""
     voltage = sensors.l1_voltage_v or config.voltage_default
-    raw = wallbox.raw if isinstance(wallbox.raw, dict) else {}
-    kitcom = raw.get("kitcom") if isinstance(raw.get("kitcom"), dict) else {}
-    observed_at = _number(kitcom.get("ts"))
-    actual_a, actual_w = _number(wallbox.instant_current_a), _number(wallbox.ev_power_w)
-    last_write = runtime.last_current_attempt_ts or 0.0
-    fresh_draw = bool(
-        wallbox.connected and wallbox.charging
-        and observed_at is not None and observed_at > last_write
-        and 0 <= runtime.now - observed_at <= min(config.sensor_stale_s, SAFETY_SENSOR_MAX_AGE_S)
-        and all((sensors.measurement_ts(name) or 0) > last_write for name in CRITICAL_SENSOR_FIELDS)
-        and actual_a is not None and actual_a >= 0 and actual_w is not None and actual_w >= 0
-    )
-    credit = min(actual_a, actual_w / voltage, current_setpoint) if fresh_draw else 0.0
+    draw = _draw_credit(config, sensors, wallbox, runtime.now, runtime.last_current_attempt_ts or 0.0,
+                        current_setpoint)
+    credit = draw or 0.0
     # SDM current is an RMS magnitude even when L1 exports. Preserve the same
     # conservative current projection as serial admission; power keeps its sign.
     soft_ceiling = math.floor(credit + min(
@@ -1199,9 +1338,91 @@ def automatic_current_ceiling(
     # Admission uses strict '<': an integer exactly on the hard boundary fails.
     hard_ceiling = math.ceil(credit + hard_headroom) - 1
     ceiling = min(config.max_amps, soft_ceiling, hard_ceiling)
+    reserve = compensation_reserve(config, sensors, runtime.now)
+    if reserve:
+        ceiling = min(ceiling, reserve.ceiling(credit))
     return ceiling, {"automatic_current_ceiling_a": ceiling,
                      "credited_ev_current_a": round(credit, 3),
-                     "ev_draw_credit_fresh": fresh_draw}
+                     "ev_draw_credit_fresh": draw is not None}
+
+
+def _native_grid_feedback(config: ControlConfig, sensors: SensorSnapshot, wallbox: WallboxSnapshot,
+                          current: int, boost: bool) -> bool:
+    values = _kitcom_values_from_raw(wallbox.raw)
+    return bool(
+        config.mode == "raspi_auto" and config.kitcom_current_command == "CC"
+        and (config.grid_charge_enabled or boost) and sensors.source == "esphome"
+        and wallbox.raw.get("operational_source") == "kitcom_usb"
+        and wallbox.status in {"KitComState:C", "KitComState:E"}
+        and wallbox.ev_connected is True and wallbox.charging
+        and wallbox.setpoint_a == current == _number(values.get("cc"))
+        and 0.5 < (wallbox.instant_current_a or 0) <= current + 0.5
+    )
+
+
+def _grid_pilot_cap(wallbox: WallboxSnapshot) -> int:
+    values = _kitcom_values_from_raw(wallbox.raw)
+    return min([32] + [int(_number(values[key]) or 0)
+                       for key in ("ccs", "ccel", "ccca") if key in values])
+
+
+def _grid_step_allowed(
+    config: ControlConfig, sensors: SensorSnapshot, wallbox: WallboxSnapshot,
+    runtime: ControlRuntime, current: int, target_w: float, boost: bool, ceiling: int,
+) -> bool:
+    """Check a fine CC step with the same measured headroom at decision and at the wire."""
+    stop_w = config.contract_hard_w if boost else config.import_stop_threshold_w
+    budget = min(target_w, config.contract_soft_w, stop_w)
+    return bool(
+        not runtime.restart_block_reason
+        and current + 1 <= min(_grid_pilot_cap(wallbox), ceiling)
+        and sensors.age_s(runtime.now) <= SAFETY_SENSOR_MAX_AGE_S
+        and sensors.grid_total_w + sensors.l1_voltage_v + GRID_STEP_RESERVE_W <= budget
+        and (sensors.import_total_w or 0) < stop_w
+    )
+
+
+def _grid_tracking_target(
+    config: ControlConfig, sensors: SensorSnapshot, wallbox: WallboxSnapshot, runtime: ControlRuntime,
+    current: int, coarse: int, ceiling: int, target_w: float, boost: bool, details: dict[str, Any],
+) -> int:
+    """Close the last gap using net SDM error, without treating CC as actual load."""
+    error_w = min(target_w, config.contract_soft_w) - sensors.grid_total_w
+    details["grid_margin_w"] = round(error_w, 1)
+    if error_w < 0:
+        # Back off by the observed excess. Reverting to floor(CCI + error/V)
+        # would undo several successful steps even for a few watts of excess.
+        details["grid_tracking"] = "reduce"
+        return max(config.min_amps, min(ceiling, current - math.ceil(-error_w / sensors.l1_voltage_v)))
+    if ceiling < current:
+        details["grid_tracking"] = "ceiling"
+        return max(config.min_amps, ceiling)
+    # A different household load switching off can open a large ramp. It is
+    # not proof that the vehicle followed the previous one-ampere change.
+    last = runtime.last_grid_step
+    if last and current == last.pilot_a + 1:
+        if wallbox.instant_current_a < last.draw_a + GRID_STEP_RESPONSE_A:
+            details["grid_tracking"] = "waiting_for_draw"
+            return current
+        details["grid_step_confirmed"] = True
+    coarse = min(coarse, _grid_pilot_cap(wallbox))
+    if coarse > current + 1:
+        return coarse
+    if not _grid_step_allowed(config, sensors, wallbox, runtime, current, target_w, boost, ceiling):
+        details["grid_tracking"] = "hold"
+        return current
+    sample = GridSample.capture(sensors, wallbox, target_w, boost)
+    previous = runtime.previous_grid_sample
+    if (previous is None or previous.pilot_a != current or previous.target_w != target_w
+            or previous.boost != boost or min(previous.stamps) <= (runtime.last_current_attempt_ts or 0)
+            or runtime.now - max(previous.stamps) > 2 * config.control_interval_s + SAFETY_SENSOR_MAX_AGE_S):
+        details["grid_tracking"] = "first_sample"
+        return current
+    if not all(new > old for new, old in zip(sample.stamps, previous.stamps)):
+        details["grid_tracking"] = "waiting_for_sample"
+        return current
+    details["grid_tracking"] = "step"
+    return current + 1
 
 
 def compute_decision(
@@ -1223,6 +1444,7 @@ def compute_decision(
         # Match the independent supervisor even if only signed SDM power is available.
         import_total = max(0.0, grid_total)
     export_total = sensors.export_total_w
+    config.sensor_stale_s = min(config.sensor_stale_s, SAFETY_SENSOR_MAX_AGE_S)
     sensor_stale = sensors.stale(config, runtime.now)
     ev_grid_boost_active, effective_grid_target_w = effective_grid_policy(config, sensors, mode, runtime.now)
     ev_renewable_completion_active = renewable_completion_active(config, sensors, mode, runtime.now)
@@ -1324,6 +1546,34 @@ def compute_decision(
             may_increase=False,
             details=details,
         )
+
+    # A safety reduction must also run during manual/HA control, actuation
+    # cooldown and urgent minimum charging. It must never authorize a start.
+    reserve = compensation_reserve(config, sensors, runtime.now)
+    if reserve and mode != "safe" and (wallbox.ev_connected is not False or wallbox.charging):
+        draw = _draw_credit(config, sensors, wallbox, runtime.now, runtime.last_current_attempt_ts or 0.0,
+                            control_setpoint or 0)
+        cap = reserve.ceiling(draw or 0.0)
+        details.update(compensation_reason=reserve.reason, compensation_loss_w=round(reserve.loss_w, 1),
+                       compensation_l1_loss_w=round(reserve.l1_loss_w, 1),
+                       compensation_ceiling_a=cap, compensation_hard_exposed=reserve.hard_exposed)
+        active = wallbox.charging or wallbox.status in {"KitComState:C", "KitComState:E"}
+        unknown_pilot = (control_setpoint is None or wallbox.raw.get("operational_source") == "rs485_modbus")
+        if active and (unknown_pilot or cap < control_setpoint):
+            # A recently changed pilot needs a complete post-write scan.
+            if draw is None and not reserve.hard_exposed and runtime.actuation_guard_active:
+                return ControlDecision(reason="compensation_waiting_feedback", may_increase=False, details=details)
+            if (cap < config.min_amps or unknown_pilot or draw is None
+                    or wallbox.setpoint_a is None or cap >= wallbox.setpoint_a):
+                return ControlDecision(action="stop", reason="compensation_loss_stop", source="SAFETY",
+                                       safety_state="guardrail", may_increase=False, details=details)
+            return ControlDecision(action="set_current", target_amps=min(cap, config.max_amps),
+                                   reason="compensation_loss_reduce", source="SAFETY",
+                                   safety_state="guardrail", may_increase=False, details=details)
+        if not active and wallbox.connected and cap < config.min_amps and (
+                mode == "raspi_auto" or (mode == "ha_primary" and runtime.ha_heartbeat_stale)):
+            return ControlDecision(reason="compensation_waiting_headroom", safety_state="guardrail",
+                                   may_increase=False, details=details)
 
     if mode == "off":
         return ControlDecision(reason="mode_off", details=details)
@@ -1595,8 +1845,17 @@ def compute_decision(
             # charging level while waiting for fresh feedback instead of trying
             # the same rejected max repeatedly (or unnecessarily dropping to 8 A).
             target_amps = max(current_setpoint, min(target_amps, ceiling))
+        # Only trim native live CC during an explicit grid session or SOC boost.
+        # Keep normal large ramps, renewable policy and all safety paths separate.
+        if (mode == "raspi_auto" and effective_grid_target_w > 0 and soft_excess <= 0
+                and config.min_amps <= current_setpoint <= config.max_amps
+                and ceiling_details["ev_draw_credit_fresh"]
+                and _native_grid_feedback(config, sensors, wallbox, current_setpoint, ev_grid_boost_active)):
+            target_amps = _grid_tracking_target(config, sensors, wallbox, runtime, current_setpoint, target_amps,
+                                                ceiling, effective_grid_target_w, ev_grid_boost_active, details)
         delta = target_amps - current_setpoint
-        if abs(delta) < config.min_change_delta_a:
+        fine_change = details.get("grid_tracking") in {"step", "reduce"}
+        if not delta or (abs(delta) < config.min_change_delta_a and not fine_change):
             return ControlDecision(target_amps=target_amps, reason="delta_below_threshold", details=details)
         if (delta > 0 and runtime.last_restart_age_s is not None
                 and runtime.last_restart_age_s < config.min_seconds_between_restarts):
@@ -1767,8 +2026,11 @@ class SmartController:
         self._wallbox_revision = 0
         self._actuation_context = threading.local()
         self._last_current_attempt_ts: float | None = None
+        self._previous_grid_sample: GridSample | None = None
+        self._last_grid_step: GridSample | None = None
         self._renewable_probe_backoff_until: float = 0.0
         self._current_wire_sequence = 0
+        self._pending_cc_readback: tuple[int, int, int] | None = None
         self.config = load_config(self.config_path)
         self._manual_session = secrets.token_hex(16) if self.config.mode == "manual" else None
         self._pause_persisted = True if self.config.mode == "safe" else None
@@ -1813,6 +2075,9 @@ class SmartController:
         self._supervisor_stop_ok = False
         self._supervisor_attempt_mono = 0.0
         self._supervisor_reason: str | None = None
+        self._previous_support_sample: SensorSnapshot | None = None
+        self._reducing_support_ts: float | None = None
+        self._authorizing_since: float | None = None
         self._supervisor_last_check_mono: float | None = None
 
     def start(self) -> None:
@@ -1862,6 +2127,9 @@ class SmartController:
     def _restart_headroom_ok(config: ControlConfig, sensor: SensorSnapshot, amps: int) -> bool:
         if sensor.stale(config):
             return False
+        reserve = compensation_reserve(config, sensor, _now())
+        if reserve and amps > reserve.ceiling(0):
+            return False
         added_w = amps * sensor.l1_voltage_v
         return bool(
             max(sensor.grid_total_w + added_w, 0.0) < min(config.contract_soft_w, config.contract_hard_w)
@@ -1881,6 +2149,8 @@ class SmartController:
             publish_gap = self._last_sensor_publish_mono is not None and now_mono - self._last_sensor_publish_mono > config.sensor_stale_s
             self._last_sensor_publish_mono = now_mono
             self.last_sensor = sensor
+            if self._previous_grid_sample and (publish_gap or sensor.stale(config)):
+                self._previous_grid_sample = None
             gate = self._restart_gate
             if gate is None:
                 return
@@ -1895,10 +2165,12 @@ class SmartController:
             elif gate.stable_since is not None:
                 self._restart_gate = replace(gate, stable_since=None, stable_sample_ts=None)
 
-    def _restart_block(self, amps: int) -> dict[str, Any] | None:
+    def _restart_block(self, amps: int, *, charging: bool = False) -> dict[str, Any] | None:
         # Called at the serial boundary: no I/O and no controller lock.
         gate = self._restart_gate
-        if gate is None:
+        # A service startup during active charging is not a request to add a
+        # second minimum load. Real safety stops still require recovery.
+        if gate is None or (charging and gate.reason == "startup"):
             return None
         config = self._safety_config()
         sensor = self.last_sensor
@@ -1949,6 +2221,57 @@ class SmartController:
             elapsed = time.monotonic() - started_at
             self._stop.wait(max(1.0, self.config.control_interval_s - elapsed))
 
+    def _support_stop_required(self, config: ControlConfig, sensor: SensorSnapshot) -> bool:
+        """React on the sensor worker's data, without polling either serial port."""
+        now = _now()
+        previous = self._previous_support_sample
+        # Keep a complete scan as baseline while individual registers advance.
+        if previous is None or previous.stale(config, now) or all(
+                sensor.measurement_ts(k) > previous.measurement_ts(k) for k in CRITICAL_SENSOR_FIELDS):
+            self._previous_support_sample = sensor
+        box = self.last_wallbox.fresh_view(now)
+        if box.connected and box.ev_connected is False and not box.charging:
+            return False
+        if previous is not None and not previous.stale(config, now):
+            # A large support loss can also happen above the SOC guard.
+            # Stop on the first new SDM overload trend, not the next CC poll.
+            delta_grid = sensor.grid_total_w - previous.grid_total_w
+            delta_l1 = sensor.l1_power_w - previous.l1_power_w
+            stressed = ((delta_grid >= COMPENSATION_STEP_W and sensor.grid_total_w >= config.contract_soft_w)
+                        or (delta_l1 >= COMPENSATION_STEP_W and
+                            (sensor.l1_power_w >= config.l1_power_soft_w
+                             or sensor.l1_current_a >= config.l1_current_soft_a)))
+            if stressed:
+                # Do not mistake the requested EV ramp alone for a loss.
+                if all(_recent(s, "pv_battery_power_w", now, BATTERY_POWER_MAX_AGE_S)
+                       and _number(s.pv_battery_power_w) is not None for s in (previous, sensor)):
+                    if previous.pv_battery_power_w - max(0, sensor.pv_battery_power_w) >= COMPENSATION_STEP_W:
+                        return True
+                if (all(_recent(s, k, now, SAFETY_SENSOR_MAX_AGE_S)
+                        for k in ("l2_power_w", "l3_power_w") for s in (previous, sensor))
+                        and _phase_support(previous, now) - _phase_support(sensor, now) >= COMPENSATION_STEP_W / 3):
+                    return True
+        reserve = compensation_reserve(config, sensor, now)
+        if not reserve or not reserve.hard_exposed:
+            return False
+        # At projected hard overload do not wait for modulation if the BMS
+        # warns, the station cannot be read, or even the minimum cannot fit.
+        if sensor.pv_battery_warning and reserve.reason == sensor.pv_battery_warning:
+            return True
+        reducing = self._reducing_support_ts
+        if (reducing is not None and 0 <= now - reducing <= config.sensor_stale_s
+                and (sensor.ts or 0) <= reducing):
+            # One scan for a confirmed/in-flight reduction. Old SDM results
+            # cannot measure its effect. Real hard limits and stale data have
+            # already preempted this branch, as has a BMS warning.
+            return False
+        if not box.connected:
+            return True
+        if not box.charging and box.status not in {"KitComState:C", "KitComState:E"}:
+            return False
+        draw = _draw_credit(config, sensor, box, now, self._last_current_attempt_ts or 0, box.setpoint_a or 0)
+        return draw is None or reserve.ceiling(draw) < config.min_amps
+
     def _supervise_once(self) -> None:
         self._supervisor_last_check_mono = time.monotonic()
         config = self._safety_config()
@@ -1960,7 +2283,12 @@ class SmartController:
               or sensor.l1_current_a >= config.l1_current_hard_a):
             reason = "hard_limit_stop"
         elif self._authorization_uncertain:
-            reason = "authorization_unconfirmed_stop"
+            # Retain the same stop signature for the bounded retry interval.
+            reason = ("compensation_loss_stop" if self._supervisor_stop_signature
+                      and self._supervisor_stop_signature[0] == "compensation_loss_stop"
+                      else "authorization_unconfirmed_stop")
+        elif self._support_stop_required(config, sensor):
+            reason = "compensation_loss_stop"
         else:
             self._supervisor_reason = None
             self._supervisor_stop_signature = None
@@ -1985,6 +2313,9 @@ class SmartController:
                                 trigger_at - sensor.measurement_ts(name) for name in CRITICAL_SENSOR_FIELDS},
                 "grid_total_w": sensor.grid_total_w, "l1_current_a": sensor.l1_current_a,
                 "l1_power_w": sensor.l1_power_w, "l1_voltage_v": sensor.l1_voltage_v,
+                "l2_power_w": sensor.l2_power_w, "l3_power_w": sensor.l3_power_w,
+                "battery_w": sensor.pv_battery_power_w, "battery_soc_pct": sensor.pv_battery_soc_pct,
+                "battery_warning": sensor.pv_battery_warning,
             },
         }
         # Never poll wallbox/RS485 before this stop. CAUNOK can preempt the
@@ -2020,6 +2351,7 @@ class SmartController:
             with self._lock:
                 if self._stop_epoch == epoch:
                     self.config = candidate
+                    self._previous_grid_sample = None
                     self._stop_epoch += 1
                     if self.config.mode == "safe":
                         self._pause_persisted, self._pause_warning = True, None
@@ -2047,6 +2379,7 @@ class SmartController:
             with self._lock:
                 if self._stop_epoch == epoch:
                     self.config = candidate
+                    self._previous_grid_sample = None
                     self._stop_epoch += 1
                     self._manual_session = secrets.token_hex(16) if mode == "manual" else None
                     self._restore_pending = False
@@ -2183,6 +2516,9 @@ class SmartController:
             current, _ = control_setpoint_from_wallbox(config, wallbox)
         else:
             current, _ = self._control_setpoint_locked(config, wallbox, _now())
+        step = getattr(self._actuation_context, "grid_step", None)
+        if step and (start_when_idle or current != step.pilot_a or int(amps) != step.pilot_a + 1):
+            return {"ok": False, "error": "grid tracking pilot changed"}
         if (not start_when_idle and current is not None and int(amps) <= current
                 and (wallbox.charging or self._restart_gate is None)):
             return None
@@ -2201,26 +2537,32 @@ class SmartController:
             return {"ok": False, "error": "electrical hard limit active", "safety_state": "hard_limit"}
         # Credit EV draw only when the actual current was observed recently.
         # A stored CC/CCS limit or cached idle state is not evidence of load.
-        actual_a = _number(wallbox.instant_current_a)
-        actual_w = _number(wallbox.ev_power_w)
         last_actuation_ts = self._last_current_attempt_ts or 0.0
-        measured_after_actuation = bool(
-            all(sensor.measurement_ts(name) > last_actuation_ts for name in CRITICAL_SENSOR_FIELDS)
-            and observed_at is not None and observed_at > last_actuation_ts
-        )
-        recent_draw = bool(
-            not start_when_idle and wallbox.connected and wallbox.charging
-            and measured_after_actuation
-            and observed_at is not None and 0 <= _now() - observed_at <= config.sensor_stale_s
-            and actual_a is not None and actual_a >= 0 and actual_w is not None and actual_w >= 0
-        )
-        credited_a = min(actual_a, actual_w / sensor.l1_voltage_v, current or 0) if recent_draw else 0.0
+        now = _now()
+        draw = None if start_when_idle else _draw_credit(config, sensor, wallbox, now, last_actuation_ts, current or 0)
+        if step:
+            boost, target_w = effective_grid_policy(config, sensor, config.mode, now)
+            runtime = ControlRuntime(now=now, last_current_attempt_ts=last_actuation_ts,
+                                     restart_block_reason=(self._restart_block(amps, charging=True) or {}).get("reason"))
+            ceiling, feedback = automatic_current_ceiling(config, sensor, wallbox, runtime, current)
+            if (draw is None or not feedback["ev_draw_credit_fresh"]
+                    or (boost, target_w) != (step.boost, step.target_w)
+                    or not _native_grid_feedback(config, sensor, wallbox, current, boost)
+                    or not _grid_step_allowed(config, sensor, wallbox, runtime, current, target_w, boost, ceiling)):
+                return {"ok": False, "error": "grid tracking feedback or headroom changed"}
+            # Use the final pre-write CCI as the baseline, not the earlier poll.
+            self._actuation_context.grid_step = replace(step, draw_a=wallbox.instant_current_a)
+        credited_a = draw or 0.0
         added_a = max(0.0, int(amps) - credited_a)
         added_w = added_a * sensor.l1_voltage_v
         if (max(sensor.grid_total_w + added_w, 0.0) >= config.contract_hard_w
                 or max(sensor.l1_power_w + added_w, 0.0) >= config.l1_power_hard_w
                 or sensor.l1_current_a + added_a >= config.l1_current_hard_a):
             return {"ok": False, "error": "requested current would exceed electrical hard limit", "safety_state": "projected_hard_limit"}
+        reserve = compensation_reserve(config, sensor, now)
+        if reserve and int(amps) > reserve.ceiling(credited_a):
+            return {"ok": False, "error": "insufficient headroom without inverter support",
+                    "safety_state": "compensation_loss", "compensation_ceiling_a": reserve.ceiling(credited_a)}
         return None
 
     def note_current_wire_attempt(self) -> None:
@@ -2236,6 +2578,7 @@ class SmartController:
     def current_actuation(
         self, amps: int, *, start_when_idle: bool = False, wallbox: WallboxSnapshot | None = None,
         expected_epoch: int | None = None, admission_at_wire_only: bool = False,
+        grid_step: GridSample | None = None,
     ):
         """Serialize mutations; cap callers may defer admission to the mandatory wire callback."""
         epoch = self._stop_epoch if expected_epoch is None else expected_epoch
@@ -2244,6 +2587,8 @@ class SmartController:
             revision = self._wallbox_revision
             previous_epoch = getattr(self._actuation_context, "epoch", None)
             previous_wallbox = getattr(self._actuation_context, "wallbox", None)
+            previous_step = getattr(self._actuation_context, "grid_step", None)
+            self._actuation_context.grid_step = grid_step
             self._actuation_context.epoch = epoch
             self._actuation_context.wallbox = wallbox
             try:
@@ -2253,8 +2598,12 @@ class SmartController:
                     error = self.validate_current_admission(amps, start_when_idle=start_when_idle, wallbox=wallbox)
                     if error:
                         raise RuntimeError(error["error"])
+                if start_when_idle:
+                    self._authorizing_since = time.monotonic()
                 yield
             finally:
+                if start_when_idle:
+                    self._authorizing_since = None
                 # Samples must also follow completion of I/O when a frame was
                 # actually attempted. A rejected request leaves the barrier alone.
                 if self._current_wire_sequence != wire_sequence:
@@ -2262,6 +2611,8 @@ class SmartController:
                     # A wire attempt can outlive a timeout, stop or mode change.
                     # Never retain the pre-write CC if no readback replaced it.
                     with self._lock:
+                        if epoch == self._stop_epoch:
+                            self._last_grid_step = self._actuation_context.grid_step
                         if revision == self._wallbox_revision:
                             self.invalidate_wallbox()
                 if previous_epoch is None:
@@ -2269,11 +2620,13 @@ class SmartController:
                 else:
                     self._actuation_context.epoch = previous_epoch
                 self._actuation_context.wallbox = previous_wallbox
+                self._actuation_context.grid_step = previous_step
 
 
     def apply_current(self, target_amps: int, reason: str, source: str, *, start_when_idle: bool = True,
                       expected_epoch: int | None = None,
-                      observation: WallboxSnapshot | None = None) -> dict[str, Any]:
+                      observation: WallboxSnapshot | None = None,
+                      grid_step: GridSample | None = None) -> dict[str, Any]:
         source = _clean_source(source)
         epoch = self._stop_epoch if expected_epoch is None else expected_epoch
         with self._lock:
@@ -2308,6 +2661,7 @@ class SmartController:
 
         steps: list[dict[str, Any]] = []
 
+        pending_cc = None
         if not self.kitcom_current_sender:
             result = {
                 "ok": False,
@@ -2329,13 +2683,18 @@ class SmartController:
             result = {"ok": False, "backend": "kitcom_usb", "target_amps": target_amps,
                       "kitcom_command": command, "source": source, "reason": reason, "steps": steps, "ts": _now()}
             try:
-                with self.current_actuation(target_amps, start_when_idle=start_after_set_current, wallbox=wallbox, expected_epoch=epoch):
+                with self.current_actuation(target_amps, start_when_idle=start_after_set_current,
+                                            wallbox=wallbox, expected_epoch=epoch, grid_step=grid_step):
+                    if reason == "compensation_loss_reduce" and source == "SAFETY":
+                        self._reducing_support_ts = _now()
                     status, response = sender(target_amps, command, source, reason)
                     if start_after_set_current:
                         # Preparation in B can still report the old CC.
                         self.invalidate_wallbox()
                     else:
                         self.publish_current_readback(response, epoch)
+                        if command == "CC" and response.get("readback_pending") is True:
+                            pending_cc = (epoch, self._wallbox_revision, self._current_wire_sequence)
                     steps.append({"kind": step_kind, "http_status": status, "response": response})
                     result.update(ok=status < 400 and response.get("ok", False), http_status=status, response=response)
                     if not result["ok"]:
@@ -2358,6 +2717,7 @@ class SmartController:
             if epoch == self._stop_epoch:
                 self.last_command = result
                 self.last_command_ts = _now()
+                self._pending_cc_readback = pending_cc
             elif result.get("ok"):
                 result.update(ok=False, error="command superseded by stop or configuration change")
             self._append_control_log({"event": "apply_current_via_kitcom", **result})
@@ -2474,6 +2834,47 @@ class SmartController:
             return snapshot.fresh_view(_now())
         return WallboxSnapshot()
 
+    def _reconcile_cc_locked(self, wallbox: WallboxSnapshot, now: float) -> None:
+        """Only the next independent poll may resolve a missing live CC readback."""
+        pending, self._pending_cc_readback = self._pending_cc_readback, None
+        if pending != (self._stop_epoch, self._wallbox_revision, self._current_wire_sequence):
+            return
+        command = self.last_command or {}
+        response = command.get("response") or {}
+        target = command.get("target_amps")
+        writes = response.get("writes") or []
+        generation = response.get("actuation_generation")
+        after = (response.get("after") or {}).get("values") or {}
+        if (command.get("ok") is not False or response.get("ok") is not False
+                or response.get("operation") != "kitcom_current_set" or type(generation) is not int
+                or after.get("state") not in {"C", "E"} or type(target) is not int
+                or response.get("planned_command") != f"CC:{target:02d}"
+                or len(writes) != 1 or writes[0].get("ok") is not True
+                or writes[0].get("command") != response["planned_command"]):
+            return
+        sample = wallbox.raw.get("kitcom") or {}
+        stamp = _number(sample.get("ts"))
+        values = sample.get("values") or {}
+        if (self.last_command_ts is None or stamp is None
+                or not self.last_command_ts < stamp <= now <= self.last_command_ts + KITCOM_MAX_AGE_S
+                or wallbox.raw.get("operational_source") != "kitcom_usb" or not wallbox.connected
+                or sample.get("ok") is not True or sample.get("read_ok") is not True or sample.get("last_error")
+                or type(sample.get("actuation_generation")) is not int or sample["actuation_generation"] != generation
+                or values.get("state") not in {"C", "E"}
+                or str(values.get("error") or "").lower() not in {"", "0", "00", "none"}
+                or wallbox.setpoint_a != target or _number(values.get("cc")) != target
+                or kitcom_current_readback(sample, "CC", str(target)) is not True):
+            return
+        # Keep the original API response, failed step, log and timestamps intact.
+        # Do not publish a command as telemetry or relax any post-write barrier.
+        confirmed = dict(command, ok=True)
+        details = {"initial_error": confirmed.pop("error", None),
+                   "initial_http_status": confirmed.pop("http_status", None),
+                   "sample_ts": stamp, "confirmed_ts": now, "actuation_generation": generation}
+        self.last_command = dict(confirmed, late_readback=details)
+        self._append_control_log({"event": "kitcom_current_confirmed_late", "command_ts": command["ts"],
+                                  "target_amps": target, "source": command["source"], **details})
+
     def apply_current_without_start(self, target_amps: int, reason: str, source: str) -> dict[str, Any]:
         return self.apply_current(target_amps, reason=reason, source=source, start_when_idle=False)
 
@@ -2491,6 +2892,10 @@ class SmartController:
             # Invalidate pending CC/CAUOK before waiting for serial access.
             # CAUNOK bypasses the actuation lock and preempts diagnostic reads.
             self._stop_epoch += 1
+            self._authorizing_since = None
+            self._reducing_support_ts = None
+            self._previous_grid_sample = None
+            self._last_grid_step = None
             if source == "SAFETY":
                 self._arm_restart_gate(reason)
         steps: list[dict[str, Any]] = []
@@ -2502,6 +2907,8 @@ class SmartController:
             result = {"ok": True, "backend": "kitcom_usb", "stopped_via": "kitcom_caunok", "steps": steps, "reason": reason}
         except Exception as exc:
             result = {"ok": False, "backend": "kitcom_usb", "error": str(exc), "steps": steps, "reason": reason}
+            if source == "SAFETY" and reason == "compensation_loss_stop":
+                self._authorization_uncertain = True
         if pause:
             # STOP is already on the wire (or failed). A stalled config
             # volume must not block supervision, retries or status requests.
@@ -2536,10 +2943,19 @@ class SmartController:
             wallbox = self.last_wallbox.fresh_view(now)
             runtime = self._runtime_locked(now, config, sensor)
             decision = compute_decision(config, sensor, wallbox, runtime)
+            # Between CC and CAUOK we explicitly discarded the prior idle
+            # snapshot. Report the operation, not a fictional communication
+            # failure. Never make this gap operational or reuse old readings.
+            since = self._authorizing_since
+            if (decision.reason == "wallbox_offline" and since is not None
+                    and (not wallbox.raw or self.last_wallbox.connected)
+                    and 0 <= time.monotonic() - since < KITCOM_MAX_AGE_S):
+                decision = ControlDecision(reason="actuation_in_progress", safety_state="cooldown",
+                                           may_increase=False, details=decision.details)
             cooldown = None
             if self.last_restart_ts:
                 cooldown = max(0.0, config.min_seconds_between_restarts - (now - self.last_restart_ts))
-            restart_block = self._restart_block(config.min_amps)
+            restart_block = self._restart_block(config.min_amps, charging=wallbox.charging)
             if restart_block:
                 cooldown = max(cooldown or 0.0, restart_block["cooldown_remaining_s"])
             actuation_guard = max(0.0, self.actuation_guard_until - now)
@@ -2987,6 +3403,23 @@ class SmartController:
             runtime.control_setpoint_a, runtime.control_setpoint_source = self._control_setpoint_locked(config, wallbox, now)
             decision = compute_decision(config, sensor, wallbox, runtime)
             self.last_decision = decision
+            if decision.source == "SAFETY":
+                self._pending_cc_readback = None
+            elif self._pending_cc_readback is not None:
+                self._reconcile_cc_locked(wallbox, now)
+            tracking = decision.details.get("grid_tracking")
+            grid_step = None
+            if wallbox.ev_connected is False or decision.details.get("grid_step_confirmed"):
+                self._last_grid_step = None
+            if tracking in {"first_sample", "step"}:
+                sample = GridSample.capture(sensor, wallbox, decision.details["effective_grid_target_w"],
+                                            decision.details["ev_grid_boost_active"])
+                if tracking == "step":
+                    grid_step = sample
+                else:
+                    self._previous_grid_sample = sample
+            if tracking not in {"first_sample", "waiting_for_sample"}:
+                self._previous_grid_sample = None
             if decision.reason in {"ev_renewable_grid_import_reduce", "ev_renewable_grid_import_stop"}:
                 self._renewable_probe_backoff_until = now + RENEWABLE_PROBE_BACKOFF_S
             dry_run = config.autopilot_dry_run
@@ -3004,9 +3437,12 @@ class SmartController:
                 )
             return
         if decision.action in {"set_current", "start", "park_current"} and decision.target_amps is not None:
-            self.apply_current(decision.target_amps, decision.reason, decision.source,
-                               start_when_idle=decision.action != "park_current", expected_epoch=epoch,
-                               observation=wallbox)
+            result = self.apply_current(
+                decision.target_amps, decision.reason, decision.source,
+                start_when_idle=decision.action != "park_current" and decision.source != "SAFETY",
+                expected_epoch=epoch, observation=wallbox, grid_step=grid_step)
+            if decision.reason == "compensation_loss_reduce" and not result.get("ok"):
+                self.stop_charging("SAFETY", "compensation_loss_stop")
         elif decision.action == "stop":
             self.stop_charging(decision.source, decision.reason)
 
@@ -3069,8 +3505,11 @@ class SmartController:
             ha_heartbeat_stale=heartbeat_stale,
             effective_mode=effective_mode,
             actuation_guard_active=self.actuation_guard_until > now,
-            restart_block_reason=(self._restart_block(config.min_amps) or {}).get("reason"),
+            restart_block_reason=(self._restart_block(
+                config.min_amps, charging=self.last_wallbox.fresh_view(now).charging) or {}).get("reason"),
             last_current_attempt_ts=self._last_current_attempt_ts,
+            previous_grid_sample=self._previous_grid_sample,
+            last_grid_step=self._last_grid_step,
             renewable_probe_backoff_remaining_s=max(0.0, self._renewable_probe_backoff_until - now),
         )
 
